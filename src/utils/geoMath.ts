@@ -1,9 +1,8 @@
 import type { AnalysisMode, ConfidenceLevel, PointRow } from '../types/geo';
 
 export const ZMAX = 19;
+export const ZMAX_SAT = 20;
 export const MAXTOL = 60;
-const GRACE = 5;
-const NEAR = 40;
 
 export function mpp(lat: number, z: number): number {
   return (156543.03392 * Math.cos((lat * Math.PI) / 180)) / Math.pow(2, z);
@@ -22,51 +21,59 @@ export function isEffectiveInside(r: PointRow): boolean {
   return r.inside;
 }
 
-export function classifyPoints(rows: PointRow[], tolMeters: number, mode: AnalysisMode): void {
-  const isRasterLike = mode === 'esri';
+export function classifyPoints(
+  rows: PointRow[],
+  tolMeters: number,
+  mode: AnalysisMode,
+  includeToleranceMargin: boolean = true
+): void {
+  const isRasterLike = mode === 'esri' || mode === 'sat';
 
   rows.forEach((r) => {
     r.rescued = false;
-    if (!r.valid || r.excess == null) {
+    r.inToleranceOnly = false;
+    if (!r.valid) {
       r.inside = false;
       r.confidence = 'alta';
       return;
     }
 
-    const tolPx = tolMeters / r.mpp;
-    const halfPxSlack = isRasterLike ? 0.5 : 0;
-    r.inside = r.excess <= tolPx + halfPxSlack;
+    if (mode === 'sat' && r.satCorridorOk === false) {
+      r.inside = false;
+      r.inToleranceOnly = false;
+      r.confidence = 'alta';
+      return;
+    }
 
-    // Determine confidence level
-    const marginMeters = (r.excess - tolPx) * r.mpp;
-    if (r.inside) {
-      r.confidence = marginMeters <= -1.5 ? 'alta' : 'media';
+    if (r.excess == null) {
+      r.inside = false;
+      r.confidence = 'alta';
+      return;
+    }
+
+    const halfPxSlack = isRasterLike ? 0.5 : 0;
+    const excessMeters = !isRasterLike && r.osmExcessMeters != null ? r.osmExcessMeters : r.excess * r.mpp;
+    const coreInside = isRasterLike ? r.excess <= halfPxSlack : excessMeters <= 0;
+
+    if (coreInside) {
+      r.inside = true;
+      r.inToleranceOnly = false;
+      r.confidence = mode === 'sat' && r.satConfidence ? r.satConfidence : 'alta';
+    } else if (tolMeters > 0 && (isRasterLike ? r.excess <= tolMeters / r.mpp + halfPxSlack : excessMeters <= tolMeters)) {
+      r.inToleranceOnly = true;
+      r.inside = includeToleranceMargin;
+      r.confidence = 'dudosa';
     } else {
-      r.confidence = marginMeters <= 5 ? 'dudosa' : 'alta';
+      r.inside = false;
+      r.inToleranceOnly = false;
+      r.confidence =
+        mode === 'sat' && r.satConfidence
+          ? r.satConfidence
+          : excessMeters <= tolMeters + 3
+          ? 'dudosa'
+          : 'alta';
     }
   });
-
-  if (mode === 'osm' || mode === 'hybrid') {
-    const firm = rows.filter((r) => r.inside && r.excess != null && r.excess <= (tolMeters * 0.6) / r.mpp);
-    rows.forEach((r) => {
-      if (!r.valid || r.inside || r.excess == null || r.excess > (tolMeters + GRACE) / r.mpp) return;
-      const near = NEAR / r.mpp;
-      for (let i = 0; i < firm.length; i++) {
-        const f = firm[i];
-        const sameWay = f.wayId != null && f.wayId === r.wayId;
-        const samePlate = Boolean(r.plate && f.plate && r.plate === f.plate);
-        if (!sameWay && !samePlate) continue;
-        const dx = f.x - r.x;
-        const dy = f.y - r.y;
-        if (dx * dx + dy * dy <= near * near) {
-          r.inside = true;
-          r.rescued = true;
-          r.confidence = sameWay ? 'media' : 'dudosa';
-          break;
-        }
-      }
-    });
-  }
 
   if (mode === 'hybrid') {
     rows.forEach((r) => {
@@ -74,17 +81,17 @@ export function classifyPoints(rows: PointRow[], tolMeters: number, mode: Analys
       if (r.rasterInside !== undefined && r.osmInside !== undefined) {
         if (r.rasterInside && r.osmInside) {
           r.inside = true;
-          r.confidence = 'alta';
+          r.confidence = r.inToleranceOnly ? 'dudosa' : 'alta';
         } else if (!r.rasterInside && !r.osmInside) {
           r.inside = false;
           r.confidence = 'alta';
         } else {
           const osmEx = r.osmExcessMeters;
-          if (r.rasterInside && osmEx != null && osmEx <= tolMeters + 3.0) {
-            r.inside = true;
-            r.confidence = 'media';
-          } else if (osmEx == null || osmEx > tolMeters + 12) {
-            // Raster likely hit a white building/plaza far from any OSM road
+          if (r.rasterInside && osmEx != null && osmEx <= tolMeters + 2.0) {
+            r.inToleranceOnly = osmEx > 0;
+            r.inside = osmEx <= 0 ? true : includeToleranceMargin;
+            r.confidence = osmEx <= 0 ? 'media' : 'dudosa';
+          } else if (osmEx == null || osmEx > tolMeters + 10) {
             r.inside = false;
             r.confidence = 'dudosa';
           } else {

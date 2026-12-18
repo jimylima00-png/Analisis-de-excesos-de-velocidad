@@ -37,12 +37,15 @@ function sameRoadColor(d: Uint8ClampedArray, p1: number, p2: number): boolean {
 
 // Bridges text labels ("Carretera Panamericana Sur") and route shields ("PE-1S") inside road fills
 // across horizontal, vertical, and both diagonal axes when both sides share the same road color.
-function closeGaps(bits: Uint8Array, d: Uint8ClampedArray): void {
+function closeGaps(bits: Uint8Array, d: Uint8ClampedArray, colorMap?: Uint8Array): void {
   const add = new Uint8Array(8192);
   const GAP = 18;
   const has = (i: number) => (bits[i >> 3] >> (i & 7)) & 1;
-  const put = (i: number) => {
+  const put = (i: number, colorVal?: number) => {
     add[i >> 3] |= 1 << (i & 7);
+    if (colorMap && colorVal) {
+      colorMap[i] = colorVal;
+    }
   };
 
   const scanLine = (x0: number, y0: number, dx: number, dy: number) => {
@@ -57,8 +60,9 @@ function closeGaps(bits: Uint8Array, d: Uint8ClampedArray): void {
         if (last >= 0 && step - lastStep > 1 && step - lastStep - 1 <= GAP && sameRoadColor(d, last, idx)) {
           let cx = x0 + (lastStep + 1) * dx;
           let cy = y0 + (lastStep + 1) * dy;
+          const col = colorMap ? colorMap[last] || colorMap[idx] : 0;
           for (let s = lastStep + 1; s < step; s++) {
-            put((cy << 8) | cx);
+            put((cy << 8) | cx, col);
             cx += dx;
             cy += dy;
           }
@@ -94,6 +98,7 @@ function closeGaps(bits: Uint8Array, d: Uint8ClampedArray): void {
     let head = 0;
     let tail = 0;
     let touchesBorder = false;
+    let surroundingColor = 0;
     qBuf[tail++] = i;
     seen[i] = 1;
 
@@ -104,21 +109,41 @@ function closeGaps(bits: Uint8Array, d: Uint8ClampedArray): void {
       if (cx === 0 || cx === 255 || cy === 0 || cy === 255) touchesBorder = true;
 
       let n: number;
-      if (cx > 0 && !hasNow((n = c - 1)) && !seen[n]) {
-        seen[n] = 1;
-        qBuf[tail++] = n;
+      if (cx > 0) {
+        n = c - 1;
+        if (!hasNow(n) && !seen[n]) {
+          seen[n] = 1;
+          qBuf[tail++] = n;
+        } else if (hasNow(n) && !surroundingColor && colorMap) {
+          surroundingColor = colorMap[n];
+        }
       }
-      if (cx < 255 && !hasNow((n = c + 1)) && !seen[n]) {
-        seen[n] = 1;
-        qBuf[tail++] = n;
+      if (cx < 255) {
+        n = c + 1;
+        if (!hasNow(n) && !seen[n]) {
+          seen[n] = 1;
+          qBuf[tail++] = n;
+        } else if (hasNow(n) && !surroundingColor && colorMap) {
+          surroundingColor = colorMap[n];
+        }
       }
-      if (cy > 0 && !hasNow((n = c - 256)) && !seen[n]) {
-        seen[n] = 1;
-        qBuf[tail++] = n;
+      if (cy > 0) {
+        n = c - 256;
+        if (!hasNow(n) && !seen[n]) {
+          seen[n] = 1;
+          qBuf[tail++] = n;
+        } else if (hasNow(n) && !surroundingColor && colorMap) {
+          surroundingColor = colorMap[n];
+        }
       }
-      if (cy < 255 && !hasNow((n = c + 256)) && !seen[n]) {
-        seen[n] = 1;
-        qBuf[tail++] = n;
+      if (cy < 255) {
+        n = c + 256;
+        if (!hasNow(n) && !seen[n]) {
+          seen[n] = 1;
+          qBuf[tail++] = n;
+        } else if (hasNow(n) && !surroundingColor && colorMap) {
+          surroundingColor = colorMap[n];
+        }
       }
     }
 
@@ -126,6 +151,9 @@ function closeGaps(bits: Uint8Array, d: Uint8ClampedArray): void {
       for (let k = 0; k < tail; k++) {
         const pp = qBuf[k];
         bits[pp >> 3] |= 1 << (pp & 7);
+        if (colorMap && surroundingColor) {
+          colorMap[pp] = surroundingColor;
+        }
       }
     }
   }
@@ -169,7 +197,11 @@ function buildMask(img: HTMLImageElement): TileMaskResult {
     }
   }
 
-  const out: TileMaskResult = { bits: new Uint8Array(8192), placeholder: false };
+  const out: TileMaskResult = {
+    bits: new Uint8Array(8192),
+    colorMap: new Uint8Array(65536),
+    placeholder: false,
+  };
   if (best / 65536 > 0.9 && Math.max(Lr, Lg, Lb) - Math.min(Lr, Lg, Lb) <= 3) {
     out.placeholder = true;
     return out;
@@ -179,6 +211,7 @@ function buildMask(img: HTMLImageElement): TileMaskResult {
   core.fill(0);
   thick.fill(0);
   fm.fill(0);
+  const colorMap = out.colorMap!;
 
   for (let i = 0; i < 65536; i++) {
     const r = d[i * 4];
@@ -189,12 +222,28 @@ function buildMask(img: HTMLImageElement): TileMaskResult {
     const db = b - Lb;
     if (dr * dr + dg * dg + db * db < 49) continue;
 
-    // Solo carreteras OSM (verde: autopista/troncal, rojo/salmón/naranja: troncal/primaria).
-    // Se excluyen explícitamente las calles urbanas blancas o grises de pueblos/ciudades.
+    // Cartografía OpenStreetMap:
+    // 1. Azul (Autopistas / Vía Rápida / Motorway): e.g. Panamericana Sur puente sobre Río Cañete
+    const isHighwayBlue = b - r >= 26 && b - g >= 12 && b >= 150 && r <= 168 && g <= 195;
+    // 2. Verde (Carretera Troncal / Trunk): e.g. PE-1S tramo troncal
     const isHighwayGreen = g - Math.max(r, b) >= 16 && g >= 135;
-    const isHighwayRed = r - Math.max(g, b) >= 22 && r >= 165 && g >= 60 && b >= 60;
-    if (isHighwayGreen || isHighwayRed) {
+    // 3. Rojo / Salmón (Carretera Primaria / Primary): e.g. AR-104 tramo primario
+    const isHighwayRed = r - Math.max(g, b) >= 20 && r >= 160 && g >= 50 && b >= 50;
+    // 4. Amarillo / Ocre (Carretera Secundaria / Secondary):
+    const isHighwayYellow = r >= 210 && g >= 165 && b <= 145 && (r - b >= 55) && (g - b >= 25);
+
+    if (isHighwayBlue) {
       cand[i] = 1;
+      colorMap[i] = 1;
+    } else if (isHighwayGreen) {
+      cand[i] = 1;
+      colorMap[i] = 2;
+    } else if (isHighwayRed) {
+      cand[i] = 1;
+      colorMap[i] = 3;
+    } else if (isHighwayYellow) {
+      cand[i] = 1;
+      colorMap[i] = 4;
     }
   }
 
@@ -343,7 +392,7 @@ function buildMask(img: HTMLImageElement): TileMaskResult {
     }
   }
 
-  if (out.bits) closeGaps(out.bits, d);
+  if (out.bits) closeGaps(out.bits, d, out.colorMap);
   return out;
 }
 
@@ -464,6 +513,7 @@ function computeRasterDistances(rows: PointRow[], z: number): void {
     let found = -1;
     let bestD = Infinity;
     let lim = Infinity;
+    let bestColorCode = 0;
 
     for (let o = 0; o < OFFS!.length; o += 3) {
       const d2 = OFFS![o + 2];
@@ -471,14 +521,20 @@ function computeRasterDistances(rows: PointRow[], z: number): void {
       if (found < 0 && d2 > R2) break;
       const xx = cx + OFFS![o];
       const yy = cy + OFFS![o + 1];
-      const bits = g[((yy >> 8) - ty0) * 3 + ((xx >> 8) - tx0)];
+      const tx = xx >> 8;
+      const ty = yy >> 8;
+      const t = tileData[`${z}/${tx}/${ty}`];
+      const bits = t?.bits;
       if (!bits) continue;
       const idx = ((yy & 255) << 8) | (xx & 255);
       if (bits[idx >> 3] & (1 << (idx & 7))) {
         const ex = Math.max(Math.abs(xx + 0.5 - r.x) - 0.5, 0);
         const ey = Math.max(Math.abs(yy + 0.5 - r.y) - 0.5, 0);
         const dd = Math.sqrt(ex * ex + ey * ey);
-        if (dd < bestD) bestD = dd;
+        if (dd < bestD) {
+          bestD = dd;
+          bestColorCode = t.colorMap ? t.colorMap[idx] : 0;
+        }
         if (found < 0) {
           found = d2;
           lim = Math.pow(Math.sqrt(d2) + 2, 2);
@@ -491,9 +547,32 @@ function computeRasterDistances(rows: PointRow[], z: number): void {
       r.excess = bestD;
       r.rasterDist = bestD;
       r.rasterExcessPx = bestD;
+
+      if (bestColorCode === 1) {
+        r.roadColor = 'Azul';
+        r.roadType = 'Autopista (Vía Rápida)';
+      } else if (bestColorCode === 2) {
+        r.roadColor = 'Verde';
+        r.roadType = 'Carretera Troncal';
+      } else if (bestColorCode === 3) {
+        r.roadColor = 'Rojo';
+        r.roadType = 'Carretera Primaria';
+      } else if (bestColorCode === 4) {
+        r.roadColor = 'Amarillo';
+        r.roadType = 'Carretera Secundaria';
+      } else {
+        r.roadColor = null;
+        r.roadType = 'Carretera';
+      }
+
+      if (!r.road) {
+        r.road = r.roadType + (r.roadColor ? ` (OSM ${r.roadColor})` : '');
+      }
     } else {
       r.rasterDist = null;
       r.rasterExcessPx = null;
+      r.roadColor = null;
+      r.roadType = null;
     }
   });
 }
