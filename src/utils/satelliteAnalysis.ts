@@ -18,6 +18,7 @@ import {
 } from '../data/peruRoadsGeometry';
 import { mpp, proj, ZMAX, ZMAX_SAT } from './geoMath';
 import { computeOsmDistances, runOsmAnalysis } from './overpassAnalysis';
+import { evaluateOneSLuminanceRescue, LIMITS_HIT_LABEL as ONE_S_LIMITS_HIT_LABEL } from './oneSLuminanceTolerance';
 
 const PROXY_SAT_TILES = '/api/sat-tile/{z}/{x}/{y}';
 const DIRECT_SAT_TILES = 'https://mt{s}.google.com/vt/lyrs=s&x={x}&y={y}&z={z}';
@@ -7116,6 +7117,144 @@ function processSatRow(
       osm: osmClose,
       summary: `Google z${z} (${gTag}) · Esri z${ESRI_ZOOM} (${eTag}) · Guía OSM (${oTag})`,
     };
+  }
+
+  // ——— Aparte: tolerancia de luminancia 1S ———
+  // Último recurso para gotas YA rechazadas que sí apoyan sobre asfalto oscuro
+  // contiguo a una banda vial confirmada (el detector se ancló en el hombro
+  // claro adyacente). Módulo puro en oneSLuminanceTolerance.ts: no altera
+  // umbrales globales ni el resto de la cadena de decisión.
+  if (
+    !finalAccepted &&
+    finalRadar !== undefined &&
+    finalRadar.roadConfirmed === true &&
+    finalRadar.pattern !== 'none' &&
+    finalExcessM > 0 &&
+    finalExcessM <= 12 &&
+    finalRadar.centerlinePts.length >= 4
+  ) {
+    // Eje de la banda a partir de sus puntos (PCA 2D en píxeles de tesela).
+    const dotsXY = finalRadar.centerlinePts.map(([dLat, dLon]) => proj(dLat, dLon, z));
+    const mX = dotsXY.reduce((s, p) => s + p[0], 0) / dotsXY.length;
+    const mY = dotsXY.reduce((s, p) => s + p[1], 0) / dotsXY.length;
+    let cXX = 0;
+    let cYY = 0;
+    let cXY = 0;
+    for (const [px, py] of dotsXY) {
+      const dx = px - mX;
+      const dy = py - mY;
+      cXX += dx * dx;
+      cYY += dy * dy;
+      cXY += dx * dy;
+    }
+    const axisAngle = 0.5 * Math.atan2(2 * cXY, cXX - cYY);
+    // Los puntos de las líneas se extienden a lo largo de la vía; el rescate
+    // muestrea y reconstruye el polígono en el eje PERPENDICULAR a la banda.
+    const alongX = Math.cos(axisAngle);
+    const alongY = Math.sin(axisAngle);
+    const axis = { ux: -alongY, uy: alongX };
+    // Lado de la banda: promedio de los vértices del polígono proyectado
+    // sobre el eje (el polígono de una banda rechazada la rodea).
+    const polyXY = finalRadar.polygon.map(([vLat, vLon]) => proj(vLat, vLon, z));
+    let meanU = 0;
+    for (const [px, py] of polyXY) {
+      meanU += (px - r.x) * axis.ux + (py - r.y) * axis.uy;
+    }
+    meanU /= polyXY.length;
+    const bandSide: 1 | -1 = meanU >= 0 ? 1 : -1;
+    const ambiguousSide = Math.abs(meanU) / r.mpp < 0.5;
+    const patch = createSatPatchCache(rawTileData, z, r.x, r.y, Math.ceil(22 / r.mpp) + 8);
+    const tryRescue = (side: 1 | -1) =>
+      evaluateOneSLuminanceRescue({
+        sampleAt: (uM, vM) =>
+          sampleFromStore(
+            rawTileData,
+            z,
+            r.x + (axis.ux * uM - axis.uy * vM) / r.mpp,
+            r.y + (axis.uy * uM + axis.ux * vM) / r.mpp
+          ),
+        isNoise: (rr, gg, bb) => isGreenFoliage(rr, gg, bb) || isMurkyRiverWater(rr, gg, bb),
+        bandAxis: axis,
+        bandSide: side,
+        excessM: finalExcessM,
+        wayName: matchedWay !== null ? matchedWay.name : null,
+        osmDistM: matchedWay !== null && Number.isFinite(bestOsmDistM) ? bestOsmDistM : null,
+        osmHalfM: matchedWay !== null ? matchedWay.half : null,
+      });
+    let rescue = tryRescue(bandSide);
+    if (!rescue && ambiguousSide) rescue = tryRescue(bandSide === 1 ? -1 : 1);
+    if (rescue) {
+      const leftU = rescue.plateauLeftU;
+      const rightU = rescue.plateauRightU;
+      const polyRes = buildClampedPolarPolygon(
+        r.x,
+        r.y,
+        z,
+        r.mpp,
+        axis.ux,
+        axis.uy,
+        leftU,
+        rightU,
+        MAX_RAD_M,
+        true,
+        rawTileData,
+        0,
+        patch
+      );
+      const rescueDots = formatThreeLineRadarDots(
+        r.x,
+        r.y,
+        z,
+        r.mpp,
+        axis.ux,
+        axis.uy,
+        leftU,
+        (leftU + rightU) * 0.5,
+        rightU,
+        undefined,
+        rawTileData,
+        11.15,
+        0,
+        patch
+      );
+      paintCircularRadarMask(
+        z,
+        r.x,
+        r.y,
+        r.mpp,
+        polyRes.effectiveMaxR,
+        polyRes.smoothR,
+        axis.ux,
+        axis.uy,
+        leftU,
+        rightU,
+        cCode,
+        rawTileData,
+        false,
+        false,
+        0
+      );
+      const rescueSources = finalRadar.sources;
+      finalAccepted = true;
+      finalExcessM = 0;
+      finalConfidence = 'dudosa';
+      finalRadar = {
+        polygon: polyRes.polygon,
+        centerlinePts: rescueDots,
+        maxRadiusM: polyRes.effectiveMaxR,
+        minEdgeM: polyRes.minEdgeM,
+        crossWidthM: rightU - leftU,
+        limitsHit: [ONE_S_LIMITS_HIT_LABEL],
+        hasCenterline: false,
+        accepted: true,
+        roadConfirmed: true,
+        pattern: 'osm_guide',
+        stepUsed: undefined,
+        lineCount: 0,
+        lineColors: [],
+        sources: rescueSources,
+      };
+    }
   }
 
   r.satRadar = finalRadar;
