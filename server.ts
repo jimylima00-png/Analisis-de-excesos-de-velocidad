@@ -339,6 +339,9 @@ async function startServer() {
       server: {
         middlewareMode: true,
         hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
+        // El preview del sandbox llega con un host externo (…e2b.app);
+        // Vite 8 lo bloquea con 403 por defecto en modo dev.
+        allowedHosts: true,
       },
       appType: 'spa',
     });
