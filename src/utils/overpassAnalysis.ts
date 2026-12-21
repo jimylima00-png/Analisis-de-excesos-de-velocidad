@@ -440,6 +440,7 @@ export function toOsmWay(el: OverpassElement): OsmWay | null {
     roadType,
     surface: tg.surface || undefined,
     junction: tg.junction || undefined,
+    ref: tg.ref || undefined,
   };
 }
 

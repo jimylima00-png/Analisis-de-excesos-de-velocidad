@@ -24,6 +24,7 @@ export interface OsmWay {
   roadType: string;
   surface?: string;
   junction?: string;
+  ref?: string;
 }
 
 export type RadarPattern = '3_lines' | '2_lines' | 'dashed_center' | 'osm_guide' | 'none';

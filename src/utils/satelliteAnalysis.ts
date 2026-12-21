@@ -106,7 +106,6 @@ function isDarkSepiaAsphaltColor(lum: number, rb: number): boolean {
     lum >= 16 &&
     rb >= 8 &&
     ((lum <= 76 && rb <= 64 && (lum >= 25 || (rb >= 17 && rb <= 28))) ||
-      (lum <= 96 && rb >= 28 && rb <= 54) ||
       (lum <= 86 && rb >= 28 && rb <= 60) ||
       (lum <= 84 && rb <= 27 && lum >= 25) ||
       (lum <= 86 && rb <= 21 && lum >= 25))
@@ -117,6 +116,39 @@ function isWarmSunlitPavementColor(lum: number, rb: number, chr: number): boolea
   const maxRb = lum <= 118 ? 30.5 : lum <= 122 ? 29.5 : lum <= 132 ? 25.5 : 23.5;
   const maxChr = lum <= 122 ? 36 : 38;
   return lum >= 82 && lum <= 145 && rb > 6.5 && rb <= maxRb && chr <= maxChr;
+}
+
+// Isolated PE-1S (Panamericana Sur) desert-olive-grey tolerance — strictly disjoint from all existing tolerances
+function isPe1sRouteHint(osmHint?: OsmGuideHint): boolean {
+  if (!osmHint) return false;
+  const refNorm = (osmHint.ref ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (refNorm === '1S' || refNorm === 'PE1S' || /^PE1S[A-Z0-9]*$/.test(refNorm)) {
+    return true;
+  }
+  const nameNorm = (osmHint.name ?? '').toUpperCase();
+  return nameNorm.includes('PANAMERICANA SUR') || /\b(?:PE[-\s]?1S|1S)\b/.test(nameNorm);
+}
+
+function isPe1sDesertAsphaltColor(lum: number, rb: number, chr: number): boolean {
+  if (
+    isDarkSepiaAsphaltColor(lum, rb) ||
+    isWarmSunlitPavementColor(lum, rb, chr) ||
+    isCoolSunlitAsphaltColor(lum, rb)
+  ) {
+    return false;
+  }
+  return lum >= 90 && lum <= 132 && rb >= 24 && rb <= 38 && chr <= 40;
+}
+
+function isPe1sDesertMarkingColor(r: number, g: number, b: number): boolean {
+  if (isRoadMarkingPixel(r, g, b)) return false;
+  const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+  const chr = Math.max(r, g, b) - Math.min(r, g, b);
+  const rb = r - b;
+  if (r - g > (g - b) * 1.2 + 8) return false;
+  const isWarmEdgeWhite = lum >= 162 && lum <= 212 && rb >= 33 && rb <= 42 && chr <= 44;
+  const isFaintWarmDash = lum >= 130 && lum <= 155 && rb >= 25 && rb <= 38 && chr <= 40;
+  return isWarmEdgeWhite || isFaintWarmDash;
 }
 
 function buildRawTileFromRgba(d: Uint8ClampedArray): RawSatTile {
@@ -295,6 +327,8 @@ const FLAG_COOL_WHITE = 4;
 const FLAG_DARK_SEPIA = 8;
 const FLAG_WARM_SUNLIT = 16;
 const FLAG_COOL_SUNLIT = 32;
+const FLAG_PE1S_DESERT = 64;
+const FLAG_PE1S_MARKING = 128;
 
 interface SatPatchCache {
   store: Record<string, RawSatTile | undefined>;
@@ -398,6 +432,8 @@ function ensurePatchPixel(p: SatPatchCache, fx: number, fy: number): number {
   if (isDarkSepiaAsphaltColor(lum, rb)) fl |= FLAG_DARK_SEPIA;
   if (isWarmSunlitPavementColor(lum, rb, chr)) fl |= FLAG_WARM_SUNLIT;
   if (isCoolSunlitAsphaltColor(lum, rb)) fl |= FLAG_COOL_SUNLIT;
+  if (isPe1sDesertAsphaltColor(lum, rb, chr)) fl |= FLAG_PE1S_DESERT;
+  if (isPe1sDesertMarkingColor(r, g, b)) fl |= FLAG_PE1S_MARKING;
   p.rArr[idx] = r;
   p.gArr[idx] = g;
   p.bArr[idx] = b;
@@ -474,6 +510,8 @@ interface OsmGuideHint {
   wayId?: number;
   branchLocked?: boolean;
   curveQuadU?: number;
+  name?: string;
+  ref?: string;
 }
 
 interface LinePeak {
@@ -874,6 +912,186 @@ function isMottledScrubTerrain(
   return stdMottled || deepBushMottled;
 }
 
+/**
+ * Rejects fractured grey-blue/neutral rocky cliffs and loose talus slopes that bypass warm-earth
+ * and deep-shadow scrub guards. Real roads (paved or compacted unpaved) are anisotropic and
+ * longitudinally smooth along the lane axis v; fractured rock is choppy in every direction.
+ */
+function isIsotropicCoolRockyTerrain(
+  store: Record<string, RawSatTile | undefined>,
+  z: number,
+  rx: number,
+  ry: number,
+  sc: number,
+  ux: number,
+  uy: number,
+  halfU: number = 2.6,
+  curveQuadU: number = 0,
+  patch?: SatPatchCache
+): boolean {
+  const vx = -uy;
+  const vy = ux;
+  const stepM = 0.6;
+  const stepPx = stepM / sc;
+  const sampleLumRb = (fx: number, fy: number): [number, number, boolean] | null => {
+    if (patch) {
+      const idx = ensurePatchPixel(patch, fx, fy);
+      if (idx >= 0) {
+        return [patch.lum[idx], patch.rb[idx], (patch.flags[idx] & FLAG_FOLIAGE) !== 0];
+      }
+      if (idx === -1) return null;
+    }
+    const rgb = sampleFromStore(store, z, fx, fy);
+    if (!rgb) return null;
+    const l = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+    const rb = rgb[0] - rgb[2];
+    return [l, rb, isGreenFoliage(rgb[0], rgb[1], rgb[2]) || isMurkyRiverWater(rgb[0], rgb[1], rgb[2])];
+  };
+
+  let tot = 0;
+  let weakCool = 0;
+  let dvSum = 0;
+  let duSum = 0;
+  let v18 = 0;
+  const clampedCurve = Math.max(-0.055, Math.min(0.055, curveQuadU));
+
+  for (let vM = -6.0; vM <= 6.0 + 1e-6; vM += 0.6) {
+    for (let uM = -halfU; uM <= halfU + 1e-6; uM += 0.65) {
+      const uCur = Math.abs(clampedCurve) >= 1e-5 ? evalConcentricCurveU(clampedCurve, uM, vM) : uM;
+      const fx = rx + (ux * uCur + vx * vM) / sc;
+      const fy = ry + (uy * uCur + vy * vM) / sc;
+      const c = sampleLumRb(fx, fy);
+      if (!c || c[2]) continue;
+      let lvx = vx;
+      let lvy = vy;
+      let lux = ux;
+      let luy = uy;
+      if (Math.abs(clampedCurve) >= 1e-5) {
+        const uCurNext = evalConcentricCurveU(clampedCurve, uM, vM + stepM);
+        const dxV = ux * (uCurNext - uCur) + vx * stepM;
+        const dyV = uy * (uCurNext - uCur) + vy * stepM;
+        const vLen = Math.hypot(dxV, dyV) || 1;
+        lvx = dxV / vLen;
+        lvy = dyV / vLen;
+        lux = lvy;
+        luy = -lvx;
+      }
+      const cv = sampleLumRb(fx + lvx * stepPx, fy + lvy * stepPx);
+      const cu = sampleLumRb(fx + lux * stepPx, fy + luy * stepPx);
+      if (!cv || !cu) continue;
+      const dv = Math.abs(c[0] - cv[0]);
+      const du = Math.abs(c[0] - cu[0]);
+      tot++;
+      dvSum += dv;
+      duSum += du;
+      if (dv > 18) v18++;
+      if (c[1] > -24 && c[1] < 13) weakCool++;
+    }
+  }
+
+  if (tot < 48) return false;
+  const meanDv = dvSum / tot;
+  const meanDu = duSum / tot;
+  return (
+    weakCool / tot >= 0.55 &&
+    meanDv >= 11.8 &&
+    v18 / tot >= 0.20 &&
+    meanDu <= meanDv * 1.65
+  );
+}
+
+/**
+ * Route-independent detector for fractured rocky cliffs and coastal talus (including warm brown/ochre
+ * sunlit strata mixed with deep shadows) that bypass cool-only and high-luminance warm-earth guards.
+ * Real paved/unpaved roads are longitudinally smooth along v; fractured rock is isotropically choppy.
+ */
+function isIsotropicFracturedRockyCliff(
+  store: Record<string, RawSatTile | undefined>,
+  z: number,
+  rx: number,
+  ry: number,
+  sc: number,
+  ux: number,
+  uy: number,
+  halfU: number = 2.6,
+  curveQuadU: number = 0,
+  patch?: SatPatchCache
+): boolean {
+  const vx = -uy;
+  const vy = ux;
+  const stepM = 0.6;
+  const stepPx = stepM / sc;
+  const sampleLumRb = (fx: number, fy: number): [number, number, boolean] | null => {
+    if (patch) {
+      const idx = ensurePatchPixel(patch, fx, fy);
+      if (idx >= 0) {
+        return [patch.lum[idx], patch.rb[idx], (patch.flags[idx] & FLAG_FOLIAGE) !== 0];
+      }
+      if (idx === -1) return null;
+    }
+    const rgb = sampleFromStore(store, z, fx, fy);
+    if (!rgb) return null;
+    const l = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+    const rb = rgb[0] - rgb[2];
+    return [l, rb, isGreenFoliage(rgb[0], rgb[1], rgb[2]) || isMurkyRiverWater(rgb[0], rgb[1], rgb[2])];
+  };
+
+  let tot = 0;
+  let rockColorCnt = 0;
+  let dvSum = 0;
+  let duSum = 0;
+  let v18 = 0;
+  let u18 = 0;
+  const clampedCurve = Math.max(-0.055, Math.min(0.055, curveQuadU));
+
+  for (let vM = -6.0; vM <= 6.0 + 1e-6; vM += 0.6) {
+    for (let uM = -halfU; uM <= halfU + 1e-6; uM += 0.65) {
+      const uCur = Math.abs(clampedCurve) >= 1e-5 ? evalConcentricCurveU(clampedCurve, uM, vM) : uM;
+      const fx = rx + (ux * uCur + vx * vM) / sc;
+      const fy = ry + (uy * uCur + vy * vM) / sc;
+      const c = sampleLumRb(fx, fy);
+      if (!c || c[2]) continue;
+      let lvx = vx;
+      let lvy = vy;
+      let lux = ux;
+      let luy = uy;
+      if (Math.abs(clampedCurve) >= 1e-5) {
+        const uCurNext = evalConcentricCurveU(clampedCurve, uM, vM + stepM);
+        const dxV = ux * (uCurNext - uCur) + vx * stepM;
+        const dyV = uy * (uCurNext - uCur) + vy * stepM;
+        const vLen = Math.hypot(dxV, dyV) || 1;
+        lvx = dxV / vLen;
+        lvy = dyV / vLen;
+        lux = lvy;
+        luy = -lvx;
+      }
+      const cv = sampleLumRb(fx + lvx * stepPx, fy + lvy * stepPx);
+      const cu = sampleLumRb(fx + lux * stepPx, fy + luy * stepPx);
+      if (!cv || !cu) continue;
+      const dv = Math.abs(c[0] - cv[0]);
+      const du = Math.abs(c[0] - cu[0]);
+      tot++;
+      dvSum += dv;
+      duSum += du;
+      if (dv > 18) v18++;
+      if (du > 18) u18++;
+      const isWhiteLine = c[0] >= 165 && Math.abs(c[1]) <= 18;
+      if (!isWhiteLine && (c[0] < 95 || c[1] >= 12)) rockColorCnt++;
+    }
+  }
+
+  if (tot < 48) return false;
+  const meanDv = dvSum / tot;
+  const meanDu = duSum / tot;
+  return (
+    rockColorCnt / tot >= 0.60 &&
+    meanDv >= 13.5 &&
+    v18 / tot >= 0.28 &&
+    u18 / tot >= 0.25 &&
+    meanDu <= meanDv * 1.65
+  );
+}
+
 function confirmPolygonOnRoad(
   store: Record<string, RawSatTile | undefined>,
   z: number,
@@ -882,9 +1100,10 @@ function confirmPolygonOnRoad(
   sc: number,
   smoothR: Float64Array,
   isConcrete: boolean = false,
-  roadAxis?: { ux: number; uy: number; curveQuadU?: number },
+  roadAxis?: { ux: number; uy: number; curveQuadU?: number; linePeaksU?: number[] },
   allowWarmSunlitBand: boolean = false,
-  patch?: SatPatchCache
+  patch?: SatPatchCache,
+  allowPe1sDesertBand: boolean = false
 ): { confirmed: boolean; roadFrac: number } {
   let ok = 0;
   let tot = 0;
@@ -937,6 +1156,8 @@ function confirmPolygonOnRoad(
           if (isDarkSepiaAsphaltColor(lum, rb)) fl |= FLAG_DARK_SEPIA;
           if (isWarmSunlitPavementColor(lum, rb, chr)) fl |= FLAG_WARM_SUNLIT;
           if (isCoolSunlitAsphaltColor(lum, rb)) fl |= FLAG_COOL_SUNLIT;
+          if (isPe1sDesertAsphaltColor(lum, rb, chr)) fl |= FLAG_PE1S_DESERT;
+          if (isPe1sDesertMarkingColor(r, g, b)) fl |= FLAG_PE1S_MARKING;
         }
       } else {
         const rgb = sampleFromStore(store, z, fx, fy);
@@ -950,6 +1171,8 @@ function confirmPolygonOnRoad(
         if (isDarkSepiaAsphaltColor(lum, rb)) fl |= FLAG_DARK_SEPIA;
         if (isWarmSunlitPavementColor(lum, rb, chr)) fl |= FLAG_WARM_SUNLIT;
         if (isCoolSunlitAsphaltColor(lum, rb)) fl |= FLAG_COOL_SUNLIT;
+        if (isPe1sDesertAsphaltColor(lum, rb, chr)) fl |= FLAG_PE1S_DESERT;
+        if (isPe1sDesertMarkingColor(r, g, b)) fl |= FLAG_PE1S_MARKING;
       }
 
       tot++;
@@ -965,13 +1188,41 @@ function confirmPolygonOnRoad(
         allowWarmSunlitBand &&
         ((fl & FLAG_WARM_SUNLIT) !== 0 ||
           (lum >= 82 && lum <= 145 && rb <= (lum <= 122 ? 29.5 : 25.5) && chr <= 38));
+      const isPe1sDesert = allowPe1sDesertBand && (fl & FLAG_PE1S_DESERT) !== 0;
+      const isPe1sMark = allowPe1sDesertBand && (fl & FLAG_PE1S_MARKING) !== 0;
       if (isCoolSunlit) coolSunlitCnt++;
       const inOuterRing = dm >= 6.8;
       if (inOuterRing) outerRingTot++;
+      const isSoftWhiteStripe = (sr: number, sg: number, sb: number): boolean => {
+        const sLum = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+        const sChr = Math.max(sr, sg, sb) - Math.min(sr, sg, sb);
+        const sRb = sr - sb;
+        return sLum >= 105 && (sChr <= 36 || isCoolBlueCastWhite(sr, sg, sb)) && sRb <= 14;
+      };
+      const isSepiaPeakStripe = (sr: number, sg: number, sb: number): boolean => {
+        const sLum = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+        const sChr = Math.max(sr, sg, sb) - Math.min(sr, sg, sb);
+        const sRb = sr - sb;
+        return sLum >= 105 && sChr <= 38 && sRb >= 18 && sRb <= 30 && sr - sg <= (sg - sb) * 1.15 + 6;
+      };
+      const isNearPeakPos = (pxX: number, pxY: number, tolM: number): boolean => {
+        if (!roadAxis?.linePeaksU?.length) return false;
+        const dxM = (pxX - rx) * sc;
+        const dyM = (pxY - ry) * sc;
+        const vPosM = dxM * vx + dyM * vy;
+        const uRawM = dxM * roadAxis.ux + dyM * roadAxis.uy;
+        const uPosM = axisCurve !== 0 ? invertConcentricCurveUBase(axisCurve, uRawM, vPosM) : uRawM;
+        for (let k = 0; k < roadAxis.linePeaksU.length; k++) {
+          if (Math.abs(uPosM - roadAxis.linePeaksU[k]) <= tolM) return true;
+        }
+        return false;
+      };
       if (
         !isDarkSepiaRoad &&
         !(isConcrete && rb <= 30 && lum <= 148) &&
         !isWarmSunlit &&
+        !isPe1sDesert &&
+        !isPe1sMark &&
         (rb >= 12 || (!isConcrete && lum >= 96 && rb >= 7.0)) &&
         !(chr <= 46 && lum >= 122)
       ) {
@@ -994,11 +1245,6 @@ function confirmPolygonOnRoad(
       const n1Lum = n1Raw >= 0 ? n1Raw : lum;
       const n2Lum = n2Raw >= 0 ? n2Raw : lum;
       const maxJump = Math.max(Math.abs(lum - n1Lum), Math.abs(lum - n2Lum));
-      const isSoftWhiteStripe = (sr: number, sg: number, sb: number): boolean => {
-        const sLum = 0.299 * sr + 0.587 * sg + 0.114 * sb;
-        const sChr = Math.max(sr, sg, sb) - Math.min(sr, sg, sb);
-        return sLum >= 105 && (sChr <= 36 || isCoolBlueCastWhite(sr, sg, sb)) && sr - sb <= 14;
-      };
       let alongSmoothNeutral = false;
       if (roadAxis) {
         let lvx = vx;
@@ -1016,20 +1262,31 @@ function confirmPolygonOnRoad(
         const lv1 = patchSampleLumBilinear(store, z, patch, fx + 0.5 + lvx * 1.4, fy + 0.5 + lvy * 1.4) ?? lCenter;
         const lv2 = patchSampleLumBilinear(store, z, patch, fx + 0.5 - lvx * 1.4, fy + 0.5 - lvy * 1.4) ?? lCenter;
         const alongJump = Math.max(Math.abs(lCenter - lv1), Math.abs(lCenter - lv2));
+        const maxAlongJump = isDarkSepiaRoad && rb >= 17 && lum <= 85 ? 8.5 : 6.5;
         if (
-          alongJump <= 6.5 &&
-          (rb <= 8 || isDarkSepiaRoad || isWarmSunlit || (isConcrete && rb <= 30)) &&
+          alongJump <= maxAlongJump &&
+          (rb <= 8 || isDarkSepiaRoad || isWarmSunlit || isPe1sDesert || (isConcrete && rb <= 30)) &&
           (lum <= 148 || isCoolSunlit || isSoftWhiteStripe(r, g, b))
         ) {
           alongSmoothNeutral = true;
         }
       }
+      const isSelfSepiaStripeOnPeak =
+        Boolean(roadAxis?.linePeaksU?.length) &&
+        isSepiaPeakStripe(r, g, b) &&
+        isNearPeakPos(fx, fy, 0.72);
+      const pavedOrStripeForPeak = (isDarkSepiaRoad && rb >= 17) || isSelfSepiaStripeOnPeak;
       const checkNeighborMark = (nx: number, ny: number): boolean => {
+        const allowPeakStripe = pavedOrStripeForPeak && isNearPeakPos(nx, ny, 0.72);
         if (patch) {
           const pIdx = ensurePatchPixel(patch, nx, ny);
           if (pIdx >= 0) {
             if ((patch.flags[pIdx] & FLAG_MARKING) !== 0) return true;
-            return alongSmoothNeutral && isSoftWhiteStripe(patch.rArr[pIdx], patch.gArr[pIdx], patch.bArr[pIdx]);
+            if (allowPe1sDesertBand && (patch.flags[pIdx] & FLAG_PE1S_MARKING) !== 0) return true;
+            return (
+              (alongSmoothNeutral && isSoftWhiteStripe(patch.rArr[pIdx], patch.gArr[pIdx], patch.bArr[pIdx])) ||
+              (allowPeakStripe && isSepiaPeakStripe(patch.rArr[pIdx], patch.gArr[pIdx], patch.bArr[pIdx]))
+            );
           }
           if (pIdx === -1) return false;
         }
@@ -1037,12 +1294,16 @@ function confirmPolygonOnRoad(
         if (!nRgb) return false;
         return (
           isRoadMarkingPixel(nRgb[0], nRgb[1], nRgb[2]) ||
-          (alongSmoothNeutral && isSoftWhiteStripe(nRgb[0], nRgb[1], nRgb[2]))
+          (allowPe1sDesertBand && isPe1sDesertMarkingColor(nRgb[0], nRgb[1], nRgb[2])) ||
+          (alongSmoothNeutral && isSoftWhiteStripe(nRgb[0], nRgb[1], nRgb[2])) ||
+          (allowPeakStripe && isSepiaPeakStripe(nRgb[0], nRgb[1], nRgb[2]))
         );
       };
       const hasMarkingSample =
         (fl & FLAG_MARKING) !== 0 ||
-        (alongSmoothNeutral && (isSoftWhiteStripe(r, g, b) || lum <= 78 || isDarkSepiaRoad || isWarmSunlit)) ||
+        isPe1sMark ||
+        isSelfSepiaStripeOnPeak ||
+        (alongSmoothNeutral && (isSoftWhiteStripe(r, g, b) || lum <= 78 || isDarkSepiaRoad || isWarmSunlit || isPe1sDesert)) ||
         checkNeighborMark(fx + ca * 1.4, fy + sa * 1.4) ||
         checkNeighborMark(fx - sa * 1.4, fy + ca * 1.4);
       if (!hasMarkingSample && !alongSmoothNeutral && maxJump > 11.8) {
@@ -1075,8 +1336,13 @@ function confirmPolygonOnRoad(
     !isConcrete &&
     Boolean(roadAxis) &&
     isMottledScrubTerrain(store, z, rx, ry, sc, roadAxis!.ux, roadAxis!.uy, -3.4, 3.4, axisCurve, patch);
+  const rockyCoolCliff =
+    !isConcrete &&
+    Boolean(roadAxis) &&
+    isIsotropicCoolRockyTerrain(store, z, rx, ry, sc, roadAxis!.ux, roadAxis!.uy, 2.6, axisCurve, patch);
   const confirmed =
     !mottledScrub &&
+    !rockyCoolCliff &&
     (((roadFrac >= 0.54 || (sandOk && brightSand / tot > 0.28 && (ok + brightSand) / tot >= 0.72)) &&
       earth / tot <= 0.30 &&
       rough / tot <= 0.28) ||
@@ -1102,7 +1368,8 @@ function paintCircularRadarMask(
   rawCheckStore?: Record<string, RawSatTile | undefined>,
   isConcrete: boolean = false,
   allowWarmSunlitMask: boolean = false,
-  curveQuadU: number = 0
+  curveQuadU: number = 0,
+  allowPe1sDesertMask: boolean = false
 ): void {
   const paintRadPx = Math.min(110, Math.ceil(maxRadiusM / pSc));
   const cRx = Math.floor(pRx);
@@ -1162,14 +1429,17 @@ function paintCircularRadarMask(
       if (isRoadMarkingPixel(r, g, b)) fl |= FLAG_MARKING;
       if (isDarkSepiaAsphaltColor(lum, rb)) fl |= FLAG_DARK_SEPIA;
       if (isCoolSunlitAsphaltColor(lum, rb)) fl |= FLAG_COOL_SUNLIT;
+      if (isPe1sDesertAsphaltColor(lum, rb, Math.max(r, g, b) - Math.min(r, g, b))) fl |= FLAG_PE1S_DESERT;
+      if (isPe1sDesertMarkingColor(r, g, b)) fl |= FLAG_PE1S_MARKING;
     }
     const isYellowPaint = rb >= 26 && g - b >= 20 && lum >= 85;
     const isSepiaAsphalt = (fl & FLAG_DARK_SEPIA) !== 0;
-    const isMark = (fl & FLAG_MARKING) !== 0;
+    const isMark = (fl & FLAG_MARKING) !== 0 || (allowPe1sDesertMask && (fl & FLAG_PE1S_MARKING) !== 0);
+    const isPe1sAsphalt = allowPe1sDesertMask && (fl & FLAG_PE1S_DESERT) !== 0;
     const isCoolSunlit = (fl & FLAG_COOL_SUNLIT) !== 0;
     const rbLimit = isConcrete || allowWarmSunlitMask ? (lum <= 122 ? 29.5 : 24.5) : 14;
-    if (!isYellowPaint && !isSepiaAsphalt && rb >= rbLimit && lum > 88) return true;
-    if (!isConcrete && !allowWarmSunlitMask && !isYellowPaint && !isSepiaAsphalt && !isMark && lum >= 92 && rb >= 10.0) {
+    if (!isYellowPaint && !isSepiaAsphalt && !isPe1sAsphalt && !isMark && rb >= rbLimit && lum > 88) return true;
+    if (!isConcrete && !allowWarmSunlitMask && !isYellowPaint && !isSepiaAsphalt && !isPe1sAsphalt && !isMark && lum >= 92 && rb >= 10.0) {
       return true;
     }
     if (!isConcrete && !isCoolSunlit && lum > 170 && rb < 14) return true;
@@ -1387,15 +1657,17 @@ function runCircularRadar(
   paintZoom?: number,
   paintRx?: number,
   paintRy?: number,
-  paintSc?: number
+  paintSc?: number,
+  wideShiftedSearch: boolean = false
 ): CircularRadarOutput {
   const U_STEP = 0.25;
   const V_STEP = 0.45;
-  const U_MAX = 13.0;
+  const U_MAX = wideShiftedSearch ? 16.0 : 13.0;
   const V_MAX = 11.5;
-  const DISC_R = 13.4;
+  const DISC_R = wideShiftedSearch ? 16.6 : 13.4;
 
   const isConcreteRoad = isConcreteSurface(osmHint?.surface);
+  const allowPe1sDesert = !isConcreteRoad && isPe1sRouteHint(osmHint);
   const peruSpec = (osmHint?.kind && PERU_ROAD_CATALOG[osmHint.kind]) || PERU_ROAD_CATALOG.trunk;
   const osmGeoSplit = osmHint?.kind
     ? getPeruRoadGeometrySplit(osmHint.kind, osmHint.surface ? { surface: osmHint.surface } : undefined)
@@ -1412,7 +1684,7 @@ function runCircularRadar(
   const expectedTotalCarriagewayM = expectedHalfCarriagewayM * 2;
   const expectedTotalPlatformM = expectedHalfPlatformM * 2;
   const branchCenterTolM = osmHint?.branchLocked ? Math.max(4.8, osmHint.halfM + 1.8) : Math.max(8.5, osmHint ? osmHint.halfM + 4.5 : 8.5);
-  const dotClipRadiusM = osmHint?.branchLocked ? 12.6 : 11.15;
+  const dotClipRadiusM = wideShiftedSearch ? 16.5 : osmHint?.branchLocked ? 12.6 : 11.15;
   const osmBaseDeg = osmHint ? (((Math.atan2(osmHint.uy, osmHint.ux) * 180) / Math.PI + 360) % 180) : null;
   const matchesOsmCorridor = (
     leftU: number,
@@ -1429,7 +1701,9 @@ function runCircularRadar(
       return driftM <= branchCenterTolM;
     }
     const tightLimitM = Math.max(8.5, osmHint.halfM + 4.5);
-    const wideLimitM = Math.max(12.0, osmHint.halfM + 7.5);
+    const wideLimitM = wideShiftedSearch
+      ? Math.max(15.5, osmHint.halfM + 11.0)
+      : Math.max(12.0, osmHint.halfM + 7.5);
     if (driftM <= tightLimitM) return true;
     return is3LinesNeutral && driftM <= wideLimitM;
   };
@@ -1442,7 +1716,7 @@ function runCircularRadar(
   for (let v = -V_MAX; v <= V_MAX + 1e-6; v += V_STEP) vVals.push(Number(v.toFixed(2)));
   const nvStride = vVals.length;
 
-  const radarPatch = createSatPatchCache(store, z, rx, ry, Math.ceil(17.5 / sc) + 4);
+  const radarPatch = createSatPatchCache(store, z, rx, ry, Math.ceil((wideShiftedSearch ? 20.5 : 17.5) / sc) + 4);
   const rowPIdx = new Int32Array(nu);
   const rowFx = new Float64Array(nu);
   const rowFy = new Float64Array(nu);
@@ -1485,6 +1759,7 @@ function runCircularRadar(
     hasLitRoadHalf?: boolean;
     hasAdjacentLitRoad?: boolean;
     hasWarmSunlitRoad?: boolean;
+    hasPe1sDesertRoad?: boolean;
     residualTiltDeg?: number;
     diagIntrusion?: boolean;
     badCornersCount?: number;
@@ -1497,7 +1772,7 @@ function runCircularRadar(
 
   const evaluateAngle = (deg: number, curveQuadU: number = 0): AngleEval => {
     const k2 = Math.max(-0.055, Math.min(0.055, curveQuadU));
-    const discLimitSq = (k2 !== 0 ? 14.2 : DISC_R) * (k2 !== 0 ? 14.2 : DISC_R);
+    const discLimitSq = (k2 !== 0 ? Math.max(14.2, DISC_R) : DISC_R) * (k2 !== 0 ? Math.max(14.2, DISC_R) : DISC_R);
     const th = (deg * Math.PI) / 180;
     const ux = Math.cos(th);
     const uy = Math.sin(th);
@@ -1518,6 +1793,7 @@ function runCircularRadar(
     const stripeLumSum = new Float64Array(nu);
     const smoothH = new Float64Array(nu);
     const warmSunlitH = new Float64Array(nu);
+    const pe1sDesertH = new Float64Array(nu);
     const foliageH = new Float64Array(nu);
     const lumSum = new Float64Array(nu);
     const rbSum = new Float64Array(nu);
@@ -1594,6 +1870,8 @@ function runCircularRadar(
             if (isDarkSepiaAsphaltColor(lumV, rbV)) fl |= FLAG_DARK_SEPIA;
             if (isWarmSunlitPavementColor(lumV, rbV, chrV)) fl |= FLAG_WARM_SUNLIT;
             if (isCoolSunlitAsphaltColor(lumV, rbV)) fl |= FLAG_COOL_SUNLIT;
+            if (isPe1sDesertAsphaltColor(lumV, rbV, chrV)) fl |= FLAG_PE1S_DESERT;
+            if (isPe1sDesertMarkingColor(rr, gg, bb)) fl |= FLAG_PE1S_MARKING;
             rowR[ui] = rr;
             rowG[ui] = gg;
             rowB[ui] = bb;
@@ -1639,21 +1917,53 @@ function runCircularRadar(
         const isDarkSepiaAsphalt =
           (fl & FLAG_DARK_SEPIA) !== 0 &&
           ((vRough <= 9.6 && uRough <= 12.2) ||
-            (vRough <= 5.5 && lum <= 66 && rb >= 12 && rb <= 28 && uRough <= 24));
+            (vRough <= 5.8 &&
+              lum <= 72 &&
+              rb >= 12 &&
+              rb <= 28 &&
+              uRough <= 46 &&
+              (uRough <= 24 || Math.min(lUL, lUR) <= 68)));
         const isSmoothWarmSunlit =
           (fl & FLAG_WARM_SUNLIT) !== 0 &&
           vRough <= 6.2 &&
           (uRough <= 10.5 ||
             (vRough <= 5.0 && Math.min(lUL, lUR) <= 122 && Math.max(lUL, lUR) >= lum + 12));
+        const lUW3 = ui >= 3 && lums[ui - 3] >= 0 ? lums[ui - 3] : lum;
+        const lUW3R = ui + 3 < nu && lums[ui + 3] >= 0 ? lums[ui + 3] : lum;
+        const isSmoothPe1sDesert =
+          allowPe1sDesert &&
+          (fl & FLAG_PE1S_DESERT) !== 0 &&
+          vRough <= 4.5 &&
+          Math.abs(lP - lum) <= 4.5 &&
+          Math.abs(lN - lum) <= 4.5 &&
+          Math.abs(lP + lN - 2 * lum) <= 5.5 &&
+          uRough <= 5.0 &&
+          Math.abs(lUL - lum) <= 6.0 &&
+          Math.abs(lUR - lum) <= 6.0 &&
+          Math.abs(lUW3 - lum) <= 10.0 &&
+          Math.abs(lUW3R - lum) <= 10.0;
+        const isCleanSepiaStripeShoulder =
+          !isConcreteRoad &&
+          vRough <= 5.5 &&
+          chr <= 38 &&
+          rb >= 12 &&
+          rb <= 28 &&
+          lum >= 62 &&
+          lum <= 142 &&
+          uRough <= 65 &&
+          Math.min(lUL, lUR) <= 68 &&
+          Math.max(lUL, lUR) >= lum + 6;
         const isWarmEarth =
-          ((!isConcreteRoad && !isSmoothWarmSunlit && (rb >= 12 || (lum >= 95 && rb >= 7.0))) ||
+          ((!isConcreteRoad && !isSmoothWarmSunlit && !isSmoothPe1sDesert && (rb >= 12 || (lum >= 95 && rb >= 7.0))) ||
             (isConcreteRoad && (rb >= 30 || (rb >= 23 && lum > 125)))) &&
-          !isDarkSepiaAsphalt;
+          !isDarkSepiaAsphalt &&
+          !isCleanSepiaStripeShoulder;
         const isCoolSunlit = (fl & FLAG_COOL_SUNLIT) !== 0;
         const isBrightColdSand = !isConcreteRoad && !isCoolSunlit && lum > 170 && rb <= 12;
         const isCleanLongitudinalDarkOrStripe =
-          vRough <= 5.5 &&
+          vRough <= 5.8 &&
           ((lum <= 72 && (rb <= 8 || (isDarkSepiaAsphalt && rb >= 12 && rb <= 28)) && uRough <= 46) ||
+            isCleanSepiaStripeShoulder ||
             (chr <= 40 && rb <= 16 && lum >= 62 && lum <= 168 && uRough <= 65 && (lUL < 95 || lUR < 95)));
         const isGrainyNeutralAsphalt =
           !isWarmEarth && !isBrightColdSand && lum >= 54 && lum <= 98 && rb <= 10 && vRough <= 13.5 && uRough <= 14.5;
@@ -1672,6 +1982,7 @@ function runCircularRadar(
         if (pavedSlice) {
           smoothH[ui]++;
           if (isSmoothWarmSunlit) warmSunlitH[ui]++;
+          if (isSmoothPe1sDesert) pe1sDesertH[ui]++;
         }
         if (Math.abs(v) >= 5.8) {
           farTotS[ui]++;
@@ -1763,7 +2074,7 @@ function runCircularRadar(
             lum >= Math.max(152, fMin + 55) &&
             lum >= fMax - 12) ||
           (fMin >= 55 &&
-            fMin <= 96 &&
+            fMin <= 85 &&
             fMax >= 115 &&
             Math.min(lMedRb, rMedRb) >= 24 &&
             fMaxRb >= 24 &&
@@ -1876,7 +2187,14 @@ function runCircularRadar(
               rb <= 21 &&
               lum >= 103 &&
               lum >= roadMedLum + 38 &&
-              lum >= otherMedLum + 6));
+              lum >= otherMedLum + 6) ||
+            (otherMedRb >= Math.max(20, rb + 2) &&
+              roadMedLum <= 64 &&
+              chr <= 32 &&
+              rb <= 28 &&
+              lum >= 104 &&
+              lum >= roadMedLum + 42 &&
+              lum >= otherMedLum + 8));
         const isDesertBorderEdgeWhite =
           !isCliffShadowSeam &&
           ((desertEdgeAsphaltOk(lMed, lMedRb) && desertEdgePixelOk(rMed, rMedRb, lMed, lMedRb)) ||
@@ -1910,12 +2228,46 @@ function runCircularRadar(
             }
           }
         }
+        const isPe1sEdgeFlank = (roadLum: number, roadRb: number, otherLum: number, otherRb: number): boolean =>
+          roadLum >= 90 &&
+          roadLum <= 134 &&
+          roadRb >= 22 &&
+          roadRb <= 40 &&
+          otherRb >= 40 &&
+          otherLum >= roadLum + 22 &&
+          lum >= Math.max(158, roadLum + 42) &&
+          lum >= otherLum - 22 &&
+          chr <= 44 &&
+          rb >= 30 &&
+          rb <= 43 &&
+          r - g <= (g - b) * 1.2 + 8;
+        const isPe1sDesertEdgeWhite =
+          allowPe1sDesert &&
+          !isCliffShadowSeam &&
+          (isPe1sEdgeFlank(lMed, lMedRb, rMed, rMedRb) || isPe1sEdgeFlank(rMed, rMedRb, lMed, lMedRb));
+        const isPe1sDesertCenterDash =
+          allowPe1sDesert &&
+          !isCliffShadowSeam &&
+          (fl & FLAG_PE1S_MARKING) !== 0 &&
+          vRough <= 4.5 &&
+          Math.abs(lP + lN - 2 * lum) <= 6.0 &&
+          tmpLumL[nL - 1] - tmpLumL[0] <= 12 &&
+          tmpLumR[nR - 1] - tmpLumR[0] <= 12 &&
+          fMin >= 88 &&
+          fMax <= 132 &&
+          fMax - fMin <= 18 &&
+          Math.min(lMedRb, rMedRb) >= 22 &&
+          fMaxRb <= 40 &&
+          lum >= fMax + 8.5 &&
+          lum >= fMin + 12;
         const isWhite =
           isInteriorWhite ||
           isDesertBorderEdgeWhite ||
           isSepiaCastRoadWhite ||
           isWarmDesertBorderWhite ||
-          isDarkAsphaltLocalPeakWhite;
+          isDarkAsphaltLocalPeakWhite ||
+          isPe1sDesertEdgeWhite ||
+          isPe1sDesertCenterDash;
 
         const isYellow =
           rb >= (fMax < 115 ? 28 : 34) &&
@@ -2367,7 +2719,7 @@ function runCircularRadar(
       const meanNonStripeRb = rSum / tSum;
       return (
         sepiaOkBins / nonStripeBins >= 0.60 &&
-        meanNonStripeLum <= 96 &&
+        meanNonStripeLum <= 88 &&
         meanNonStripeRb <= 54 &&
         spanPavIdx(i0, i1) >= 0.55
       );
@@ -2385,8 +2737,29 @@ function runCircularRadar(
       return tc > 0 ? ws / tc : 0;
     };
 
+    const spanPe1sDesertFrac = (i0: number, i1: number): number => {
+      if (!allowPe1sDesert) return 0;
+      let ps = 0;
+      let tc = 0;
+      for (let k = Math.max(0, i0 + 1); k <= Math.min(nu - 1, i1 - 1); k++) {
+        if (totS[k] >= 10) {
+          ps += pe1sDesertH[k];
+          tc += totS[k];
+        }
+      }
+      return tc > 0 ? ps / tc : 0;
+    };
+
+    const spanPe1sDesertAsphaltOk = (col: { meanLum: number; meanRb: number }, i0: number, i1: number): boolean => {
+      if (!allowPe1sDesert || col.meanLum < 90 || col.meanLum > 134 || col.meanRb < 22 || col.meanRb > 40) {
+        return false;
+      }
+      const pFrac = spanPe1sDesertFrac(i0, i1);
+      return pFrac >= 0.15 && pFrac + spanWarmSunlitFrac(i0, i1) >= 0.55;
+    };
+
     const isPlausibleTripletSpan = (col: { meanLum: number; meanRb: number }, i0: number, i1: number): boolean => {
-      if (isPlausibleAsphaltSpan(col) || spanSepiaAsphaltOk(i0, i1)) return true;
+      if (isPlausibleAsphaltSpan(col) || spanSepiaAsphaltOk(i0, i1) || spanPe1sDesertAsphaltOk(col, i0, i1)) return true;
       const maxRb = col.meanLum <= 122 ? 29.5 : 25.5;
       return (
         col.meanLum >= 82 &&
@@ -2407,6 +2780,21 @@ function runCircularRadar(
         }
       }
       return tot > 0 && ws / tot >= 0.40;
+    };
+
+    const isPe1sDesertBandFrac = (uFrom: number, uTo: number): boolean => {
+      if (!allowPe1sDesert) return false;
+      let ps = 0;
+      let ws = 0;
+      let tot = 0;
+      for (let i = 0; i < nu; i++) {
+        if (uBins[i] >= uFrom - 1e-6 && uBins[i] <= uTo + 1e-6 && totS[i] >= 10) {
+          ps += pe1sDesertH[i];
+          ws += warmSunlitH[i];
+          tot += totS[i];
+        }
+      }
+      return tot > 0 && ps / tot >= 0.15 && (ps + ws) / tot >= 0.55;
     };
 
     const bandHasLitRoadHalf = (uFrom: number, uTo: number): boolean => {
@@ -2577,6 +2965,24 @@ function runCircularRadar(
         hasExtL && hasExtR ? (extL.meanLum + extR.meanLum) * 0.5 : hasExtL ? extL.meanLum : extR.meanLum;
       const extRb =
         hasExtL && hasExtR ? (extL.meanRb + extR.meanRb) * 0.5 : hasExtL ? extL.meanRb : extR.meanRb;
+      // Reject bright cool-grey gravel shoulder sitting beside a darker cool-blue paved highway
+      if (!isConcreteRoad && meanSpanLum >= 120 && meanSpanRb <= -10 && meanSpanRb > -26) {
+        const chkAdjRoad = (u0: number, u1: number): boolean => {
+          const adj = spanColorRange(u0, u1);
+          const hasLine = rawPeaks.some((pk) => pk.u >= u0 - 0.5 && pk.u <= u1 + 0.5 && pk.cov >= 0.22);
+          return (
+            hasLine &&
+            adj.bins >= 3 &&
+            adj.meanLum >= 65 &&
+            adj.meanLum <= meanSpanLum - 18 &&
+            adj.meanRb <= -20 &&
+            adj.meanRb <= meanSpanRb - 7
+          );
+        };
+        if (chkAdjRoad(leftU - 5.2, leftU - 0.6) || chkAdjRoad(rightU + 0.6, rightU + 5.2)) {
+          return false;
+        }
+      }
       if (Math.abs(meanSpanLum - extLum) <= 13 && Math.abs(meanSpanRb - extRb) <= 6.5 && extLum >= 102) {
         return false;
       }
@@ -2769,6 +3175,7 @@ function runCircularRadar(
           extLum >= refCol.meanLum + 24 ||
           (refCol.meanLum >= 125 && extLum <= refCol.meanLum - 48) ||
           (extRb >= refCol.meanRb + 4.8 && extRb >= 9.0) ||
+          (refCol.meanRb <= -22 && extRb >= refCol.meanRb + 8.5) ||
           (extLum >= 92 && refInt.medLum <= 72));
 
       if (!isBerm) {
@@ -3085,7 +3492,9 @@ function runCircularRadar(
 
           const col1 = veh1.ok ? veh1.fCol : rawCol1;
           const col2 = veh2.ok ? veh2.fCol : rawCol2;
-          if (!isPlausibleTripletSpan(col1, p1.i, p2.i) || !isPlausibleTripletSpan(col2, p2.i, p3.i)) continue;
+          if (!isPlausibleTripletSpan(col1, p1.i, p2.i) || !isPlausibleTripletSpan(col2, p2.i, p3.i)) {
+            continue;
+          }
           if (Math.abs(col1.meanLum - col2.meanLum) > 36) continue;
           const skipsSolidCenter = rawPeaks.some(
             (op) =>
@@ -3096,17 +3505,29 @@ function runCircularRadar(
                 !(veh1.ok && farTotS[op.i] >= 10 && farStripeH[op.i] / farTotS[op.i] < 0.18) &&
                 (pL2 < 0.68 ||
                   (totalW > 8.6 &&
-                    spanPavIdx(p1.i, op.i) >= 0.58 &&
-                    spanPavIdx(op.i, p2.i) >= 0.58 &&
-                    (Math.abs(col1.meanRb - col2.meanRb) >= 9.0 || col2.meanLum >= col1.meanLum + 18 || col2.meanLum >= 102)))) ||
+                    ((spanPavIdx(p1.i, op.i) >= 0.58 &&
+                      spanPavIdx(op.i, p2.i) >= 0.58 &&
+                      (Math.abs(col1.meanRb - col2.meanRb) >= 9.0 || col2.meanLum >= col1.meanLum + 18 || col2.meanLum >= 102)) ||
+                      (op.cov >= 0.55 &&
+                        op.stripeLum >= 145 &&
+                        p2.u - op.u >= 2.6 &&
+                        p2.u - op.u <= 4.8 &&
+                        spanPavIdx(op.i, p2.i) >= 0.58 &&
+                        !isConcreteRoad))))) ||
                 (op.u >= p2.u + 1.5 &&
                   op.u <= p3.u - 1.5 &&
                   !(veh2.ok && farTotS[op.i] >= 10 && farStripeH[op.i] / farTotS[op.i] < 0.18) &&
                   (pL1 < 0.68 ||
                     (totalW > 8.6 &&
-                      spanPavIdx(p2.i, op.i) >= 0.58 &&
-                      spanPavIdx(op.i, p3.i) >= 0.58 &&
-                      (Math.abs(col1.meanRb - col2.meanRb) >= 9.0 || col1.meanLum >= col2.meanLum + 18 || col1.meanLum >= 102)))))
+                      ((spanPavIdx(p2.i, op.i) >= 0.58 &&
+                        spanPavIdx(op.i, p3.i) >= 0.58 &&
+                        (Math.abs(col1.meanRb - col2.meanRb) >= 9.0 || col1.meanLum >= col2.meanLum + 18 || col1.meanLum >= 102)) ||
+                        (op.cov >= 0.55 &&
+                          op.stripeLum >= 145 &&
+                          op.u - p2.u >= 2.6 &&
+                          op.u - p2.u <= 4.8 &&
+                          spanPavIdx(p2.i, op.i) >= 0.58 &&
+                          !isConcreteRoad))))))
           );
           if (skipsSolidCenter) continue;
           const int1 = veh1.ok ? veh1.intStats : spanInteriorStats(p1.i, p2.i);
@@ -3223,8 +3644,29 @@ function runCircularRadar(
           ) {
             continue;
           }
+          if (
+            !isConcreteRoad &&
+            col1.meanRb <= -8 &&
+            col2.meanRb <= -8 &&
+            Math.abs(col1.meanRb - col2.meanRb) > 10.5 &&
+            (Math.abs(col1.meanLum - col2.meanLum) >= 22 ||
+              totalW > 11.5 ||
+              (totalW > 10.5 && Math.max(d12, d23) > Math.min(d12, d23) + 2.2))
+          ) {
+            continue;
+          }
           const meanSpanLum = (col1.meanLum + col2.meanLum) * 0.5;
           const meanSpanRb = (col1.meanRb + col2.meanRb) * 0.5;
+          if (
+            !isConcreteRoad &&
+            !bothDarkSepia &&
+            totalW > 11.5 &&
+            meanSpanLum >= 115 &&
+            meanSpanRb > -24 &&
+            meanSpanRb <= -10
+          ) {
+            continue;
+          }
           if (
             !isConcreteRoad &&
             totalW > 8.6 &&
@@ -3278,7 +3720,7 @@ function runCircularRadar(
               farDarkSideExt.meanRb >= 13 ||
               farDarkSideExt.meanLum >= Math.max(92, darkInt.medLum + 32);
             if (
-              darkInt.medLum <= 62 &&
+              darkInt.medLum <= 64 &&
               darkCol.meanRb <= 14 &&
               litInt.medLum >= Math.max(66, darkInt.medLum + 22) &&
               adjLitOtherSide &&
@@ -3313,25 +3755,40 @@ function runCircularRadar(
             Math.min(p1.stripeLum, p3.stripeLum) >= 112;
           // Separar calzada vs. plataforma: rechazar falsos bordes exteriores sobre bermas o cunetas
           if (!veh1.ok && !twoCrispSunlitBridgeBorders && !twoWideSymmetricWarmBridgeLanes && d12 > expectedHalfCarriagewayM + 0.50 && totalW > expectedTotalCarriagewayM + 0.75) {
+            const useOtherLaneL =
+              d23 <= d12 ||
+              col2.meanLum < col1.meanLum - 18 ||
+              (col1.meanRb <= -8 && col2.meanRb <= -8 && Math.abs(col1.meanRb - col2.meanRb) >= 9);
             const refColL =
-              d23 <= d12 ? col2 : spanColorRange(Math.max(p1.u + 0.4, p2.u - 2.4), p2.u - 0.4);
+              useOtherLaneL ? col2 : spanColorRange(Math.max(p1.u + 0.4, p2.u - 2.4), p2.u - 0.4);
             const refIntL =
-              d23 <= d12 ? int2 : spanInteriorStats(Math.max(p1.i, p2.i - 10), p2.i);
+              useOtherLaneL ? int2 : spanInteriorStats(Math.max(p1.i, p2.i - 10), p2.i);
             if (evaluateOuterAsphaltHomogeneity(p2.i, p1.i, refColL, refIntL, d23).isBerm) {
               continue;
             }
           }
           if (!veh2.ok && !twoCrispSunlitBridgeBorders && !twoWideSymmetricWarmBridgeLanes && d23 > expectedHalfCarriagewayM + 0.50 && totalW > expectedTotalCarriagewayM + 0.75) {
+            const useOtherLaneR =
+              d12 <= d23 ||
+              col1.meanLum < col2.meanLum - 18 ||
+              (col1.meanRb <= -8 && col2.meanRb <= -8 && Math.abs(col1.meanRb - col2.meanRb) >= 9);
             const refColR =
-              d12 <= d23 ? col1 : spanColorRange(p2.u + 0.4, Math.min(p3.u - 0.4, p2.u + 2.4));
+              useOtherLaneR ? col1 : spanColorRange(p2.u + 0.4, Math.min(p3.u - 0.4, p2.u + 2.4));
             const refIntR =
-              d12 <= d23 ? int1 : spanInteriorStats(p2.i, Math.min(p3.i, p2.i + 10));
+              useOtherLaneR ? int1 : spanInteriorStats(p2.i, Math.min(p3.i, p2.i + 10));
             if (evaluateOuterAsphaltHomogeneity(p2.i, p3.i, refColR, refIntR, d12).isBerm) {
               continue;
             }
           }
 
-          const strongAsphalt = pL1 >= 0.62 && pL2 >= 0.62;
+          const weakCoolGreyGravelPeaks =
+            !isConcreteRoad &&
+            meanSpanLum >= 120 &&
+            meanSpanRb <= -12 &&
+            (Math.min(p1.stripeLum - int1.medLum, p3.stripeLum - int2.medLum) < 18 ||
+              p2.stripeLum - Math.max(int1.medLum, int2.medLum) < 18 ||
+              (Math.min(p1.cov, p3.cov) < 0.25 && (p1.cov < 0.30 || p3.cov < 0.30)));
+          const strongAsphalt = pL1 >= 0.62 && pL2 >= 0.62 && !weakCoolGreyGravelPeaks;
           const reqMaxOuter = strongAsphalt ? 0.22 : 0.35;
           const reqMinOuter = strongAsphalt ? 0.10 : 0.20;
           const reqSum = strongAsphalt ? 0.48 : 0.90;
@@ -3445,6 +3902,7 @@ function runCircularRadar(
         hasLitRoadHalf: bandHasLitRoadHalf(p1.u, p3.u),
         hasAdjacentLitRoad: bandHasAdjacentLitRoad(p1.u, p3.u),
         hasWarmSunlitRoad: isWarmSunlitBandFrac(p1.u, p3.u),
+        hasPe1sDesertRoad: isPe1sDesertBandFrac(p1.u, p3.u),
         residualTiltDeg,
         diagIntrusion: corners.severeDiagIntrusion,
         badCornersCount: corners.badCornersCount,
@@ -3469,13 +3927,15 @@ function runCircularRadar(
         if (spanPav < (d12 > 5.5 ? 0.65 : 0.60)) continue;
         const colSpan = spanColorIdx(p1.i, p2.i);
         const spanSepia = spanSepiaAsphaltOk(p1.i, p2.i);
-        if (!isPlausibleAsphaltSpan(colSpan) && !spanSepia) continue;
+        const spanPe1s = spanPe1sDesertAsphaltOk(colSpan, p1.i, p2.i);
+        if (!isPlausibleAsphaltSpan(colSpan) && !spanSepia && !spanPe1s) continue;
         if (
           !isConcreteRoad &&
           colSpan.meanRb > 12.0 &&
           colSpan.meanLum > 78 &&
           !isDarkSepiaAsphaltColor(colSpan.meanLum, colSpan.meanRb) &&
-          !spanSepia
+          !spanSepia &&
+          !spanPe1s
         ) {
           continue;
         }
@@ -3827,6 +4287,7 @@ function runCircularRadar(
         hasLitRoadHalf: bandHasLitRoadHalf(leftBoundU, rightBoundU),
         hasAdjacentLitRoad: bandHasAdjacentLitRoad(leftBoundU, rightBoundU),
         hasWarmSunlitRoad: isWarmSunlitBandFrac(leftBoundU, rightBoundU),
+        hasPe1sDesertRoad: isPe1sDesertBandFrac(leftBoundU, rightBoundU),
         residualTiltDeg,
         diagIntrusion: cornersFinal.severeDiagIntrusion,
         badCornersCount: cornersFinal.badCornersCount,
@@ -3943,7 +4404,21 @@ function runCircularRadar(
         warmPaintOk && isWarmSunlitBandFrac(pMid.u - 2.6, pMid.u - 0.5) && colL.meanLum <= 135 && colL.meanRb <= 25.5;
       const warmR =
         warmPaintOk && isWarmSunlitBandFrac(pMid.u + 0.5, pMid.u + 2.6) && colR.meanLum <= 135 && colR.meanRb <= 25.5;
-      if ((!isPlausibleAsphaltSpan(colL) && !warmL) || (!isPlausibleAsphaltSpan(colR) && !warmR)) continue;
+      const pe1sL =
+        allowPe1sDesert &&
+        isPe1sDesertBandFrac(pMid.u - 2.6, pMid.u - 0.5) &&
+        colL.meanLum >= 90 &&
+        colL.meanLum <= 134 &&
+        colL.meanRb >= 22 &&
+        colL.meanRb <= 40;
+      const pe1sR =
+        allowPe1sDesert &&
+        isPe1sDesertBandFrac(pMid.u + 0.5, pMid.u + 2.6) &&
+        colR.meanLum >= 90 &&
+        colR.meanLum <= 134 &&
+        colR.meanRb >= 22 &&
+        colR.meanRb <= 40;
+      if ((!isPlausibleAsphaltSpan(colL) && !warmL && !pe1sL) || (!isPlausibleAsphaltSpan(colR) && !warmR && !pe1sR)) continue;
       if (!vehDashedL && !vehDashedR && !hasDistinctRoadSurface(pMid.u - 3.2, pMid.u + 3.2, (colL.meanLum + colR.meanLum) * 0.5, (colL.meanRb + colR.meanRb) * 0.5)) {
         continue;
       }
@@ -4222,6 +4697,7 @@ function runCircularRadar(
         hasLitRoadHalf: bandHasLitRoadHalf(leftBoundU, rightBoundU),
         hasAdjacentLitRoad: bandHasAdjacentLitRoad(leftBoundU, rightBoundU),
         hasWarmSunlitRoad: isWarmSunlitBandFrac(leftBoundU, rightBoundU),
+        hasPe1sDesertRoad: isPe1sDesertBandFrac(leftBoundU, rightBoundU),
         residualTiltDeg,
         diagIntrusion: cornersDashedFinal.severeDiagIntrusion,
         badCornersCount: cornersDashedFinal.badCornersCount,
@@ -4580,6 +5056,7 @@ function runCircularRadar(
       isConcreteRoad ||
       (ev.pattern === '3_lines' && ev.crossWidthM <= 11.5) ||
       (Boolean(ev.hasWarmSunlitRoad) && ev.crossWidthM <= 11.5);
+    const allowPe1sDesertBand = allowPe1sDesert && Boolean(ev.hasPe1sDesertRoad) && ev.crossWidthM <= 11.5;
     const polyConfirm = hasMarkings
       ? confirmPolygonOnRoad(
           store,
@@ -4593,9 +5070,11 @@ function runCircularRadar(
             ux: ev.ux,
             uy: ev.uy,
             curveQuadU: ev.curveQuadU,
+            linePeaksU: ev.linePeaks.map((pk) => pk.u - roadCenterShiftU),
           },
           allowWarmSunlitBand,
-          radarPatch
+          radarPatch,
+          allowPe1sDesertBand
         )
       : { confirmed: false, roadFrac: 0 };
     let tipEarthReject = false;
@@ -4612,6 +5091,7 @@ function runCircularRadar(
           const pIdx = ensurePatchPixel(radarPatch, rx + dx, ry + dy);
           let tr: number, tg: number, tb: number, tLum: number, trb: number, tChr: number;
           let tFoliage: boolean, tDarkSepia: boolean, tCoolSunlit: boolean, tCoolWhite: boolean, tWarmSunlit: boolean, tMark: boolean;
+          let tPe1sDesert: boolean, tPe1sMark: boolean;
           if (pIdx >= 0) {
             tr = radarPatch.rArr[pIdx];
             tg = radarPatch.gArr[pIdx];
@@ -4626,6 +5106,8 @@ function runCircularRadar(
             tCoolWhite = (fl & FLAG_COOL_WHITE) !== 0;
             tWarmSunlit = (fl & FLAG_WARM_SUNLIT) !== 0;
             tMark = (fl & FLAG_MARKING) !== 0;
+            tPe1sDesert = allowPe1sDesertBand && (fl & FLAG_PE1S_DESERT) !== 0;
+            tPe1sMark = allowPe1sDesertBand && (fl & FLAG_PE1S_MARKING) !== 0;
           } else if (pIdx === -2) {
             const tRgb = sampleFromStore(store, z, rx + dx, ry + dy);
             if (!tRgb) continue;
@@ -4639,6 +5121,8 @@ function runCircularRadar(
             tCoolWhite = isCoolBlueCastWhite(tr, tg, tb);
             tWarmSunlit = isWarmSunlitPavementColor(tLum, trb, tChr);
             tMark = isRoadMarkingPixel(tr, tg, tb);
+            tPe1sDesert = allowPe1sDesertBand && isPe1sDesertAsphaltColor(tLum, trb, tChr);
+            tPe1sMark = allowPe1sDesertBand && isPe1sDesertMarkingColor(tr, tg, tb);
           } else {
             continue;
           }
@@ -4662,57 +5146,113 @@ function runCircularRadar(
             (!isYel &&
               !tDarkSepia &&
               !isWarmSunlitTip &&
+              !tPe1sDesert &&
+              !tPe1sMark &&
               !(isConcreteRoad && trb <= 22) &&
               !isWhitePaint &&
               (trb >= 12 || (tLum >= 95 && trb >= 7.0)))
           ) {
             tipEarth++;
           }
-          if (!tMark) {
+          if (!tMark && !tPe1sMark) {
+            const isSepiaStripeRgb = (sr: number, sg: number, sb: number): boolean => {
+              const sLum = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+              const sRb = sr - sb;
+              const sChr = Math.max(sr, sg, sb) - Math.min(sr, sg, sb);
+              return sLum >= 108 && sChr <= 38 && sRb >= 18 && sRb <= 30 && sr - sg <= (sg - sb) * 1.15 + 6;
+            };
             const idxX = ensurePatchPixel(radarPatch, rx + dx + 2, ry + dy);
             let lX = tLum;
+            let rbX = trb;
             let nXMark = false;
+            let nXSepiaMark = false;
             if (idxX >= 0) {
               lX = radarPatch.lum[idxX];
+              rbX = radarPatch.rb[idxX];
               nXMark = (radarPatch.flags[idxX] & FLAG_MARKING) !== 0;
+              nXSepiaMark = isSepiaStripeRgb(radarPatch.rArr[idxX], radarPatch.gArr[idxX], radarPatch.bArr[idxX]);
             } else if (idxX === -2) {
               const nX = sampleFromStore(store, z, rx + dx + 2, ry + dy);
               if (nX) {
                 lX = 0.299 * nX[0] + 0.587 * nX[1] + 0.114 * nX[2];
+                rbX = nX[0] - nX[2];
                 nXMark = isRoadMarkingPixel(nX[0], nX[1], nX[2]);
+                nXSepiaMark = isSepiaStripeRgb(nX[0], nX[1], nX[2]);
               }
             }
             const idxY = ensurePatchPixel(radarPatch, rx + dx, ry + dy + 2);
             let lY = tLum;
+            let rbY = trb;
             let nYMark = false;
+            let nYSepiaMark = false;
             if (idxY >= 0) {
               lY = radarPatch.lum[idxY];
+              rbY = radarPatch.rb[idxY];
               nYMark = (radarPatch.flags[idxY] & FLAG_MARKING) !== 0;
+              nYSepiaMark = isSepiaStripeRgb(radarPatch.rArr[idxY], radarPatch.gArr[idxY], radarPatch.bArr[idxY]);
             } else if (idxY === -2) {
               const nY = sampleFromStore(store, z, rx + dx, ry + dy + 2);
               if (nY) {
                 lY = 0.299 * nY[0] + 0.587 * nY[1] + 0.114 * nY[2];
+                rbY = nY[0] - nY[2];
                 nYMark = isRoadMarkingPixel(nY[0], nY[1], nY[2]);
+                nYSepiaMark = isSepiaStripeRgb(nY[0], nY[1], nY[2]);
               }
             }
             const lBase = patchSampleLumBilinear(store, z, radarPatch, rx + dx + 0.5, ry + dy + 0.5) ?? tLum;
             const lV1 = patchSampleLumBilinear(store, z, radarPatch, rx + dx + 0.5 + ev.vx * 1.5, ry + dy + 0.5 + ev.vy * 1.5) ?? lBase;
             const lV2 = patchSampleLumBilinear(store, z, radarPatch, rx + dx + 0.5 - ev.vx * 1.5, ry + dy + 0.5 - ev.vy * 1.5) ?? lBase;
             const alongSmoothAsphalt =
-              Math.max(Math.abs(lBase - lV1), Math.abs(lBase - lV2)) <= 7.5 &&
+              Math.max(Math.abs(lBase - lV1), Math.abs(lBase - lV2)) <= (tDarkSepia && trb >= 17 && tLum <= 85 ? 8.5 : 7.5) &&
               !isPaleSand &&
-              (trb <= 14 || tDarkSepia || isWarmSunlitTip || (isConcreteRoad && trb <= 22)) &&
+              (trb <= 14 || tDarkSepia || isWarmSunlitTip || tPe1sDesert || (isConcreteRoad && trb <= 22)) &&
               !tFoliage;
+            const sepiaUniformChromaGrain =
+              polyConfirm.confirmed &&
+              ev.pattern === '3_lines' &&
+              0 >= ev.leftBoundU + 0.8 &&
+              0 <= ev.rightBoundU - 0.8 &&
+              tDarkSepia &&
+              trb >= 17 &&
+              trb <= 27 &&
+              tLum >= 25 &&
+              tLum <= 85 &&
+              !tFoliage &&
+              !isPaleSand &&
+              lX >= 25 &&
+              lX <= 85 &&
+              lY >= 25 &&
+              lY <= 85 &&
+              Math.abs(trb - rbX) <= 4.5 &&
+              Math.abs(trb - rbY) <= 4.5;
             const uSampleM = (dx * ev.ux + dy * ev.uy) * sc;
+            const uXSampleM = ((dx + 2) * ev.ux + dy * ev.uy) * sc;
+            const uYSampleM = (dx * ev.ux + (dy + 2) * ev.uy) * sc;
             const nearConfirmedStripe =
               !isPaleSand &&
               !tFoliage &&
               ((tChr <= 46 && trb <= 34) ||
                 (tLum >= 115 && trb <= 58 && tChr <= 58 && tr - tg <= (tg - tb) * 1.15 + 6)) &&
               ev.linePeaks.some((pk) => Math.abs(uSampleM - pk.u) <= 0.72);
+            const xJumpOk =
+              tDarkSepia &&
+              trb >= 17 &&
+              !tFoliage &&
+              !isPaleSand &&
+              nXSepiaMark &&
+              ev.linePeaks.some((pk) => Math.abs(uXSampleM - pk.u) <= 0.72);
+            const yJumpOk =
+              tDarkSepia &&
+              trb >= 17 &&
+              !tFoliage &&
+              !isPaleSand &&
+              nYSepiaMark &&
+              ev.linePeaks.some((pk) => Math.abs(uYSampleM - pk.u) <= 0.72);
             if (!nXMark && !nYMark && !nearConfirmedStripe) {
               tipNonPaint++;
-              if (!alongSmoothAsphalt && Math.max(Math.abs(tLum - lX), Math.abs(tLum - lY)) > 11.8) {
+              const xJump = xJumpOk ? 0 : Math.abs(tLum - lX);
+              const yJump = yJumpOk ? 0 : Math.abs(tLum - lY);
+              if (!alongSmoothAsphalt && !sepiaUniformChromaGrain && Math.max(xJump, yJump) > 11.8) {
                 tipRough++;
               }
             }
@@ -4765,6 +5305,7 @@ function runCircularRadar(
             const sy = ry + (ev.uy * uSample + ev.vy * vOff) / sc;
             const pIdx = ensurePatchPixel(radarPatch, sx, sy);
             let sLum: number, sRb: number, sChr: number, sFol: boolean, sDarkSepia: boolean, sWarmP: boolean, sCool: boolean, sMark: boolean;
+            let sPe1sDesert: boolean, sPe1sMark: boolean;
             if (pIdx >= 0) {
               sLum = radarPatch.lum[pIdx];
               sRb = radarPatch.rb[pIdx];
@@ -4775,6 +5316,8 @@ function runCircularRadar(
               sWarmP = (fl & FLAG_WARM_SUNLIT) !== 0;
               sCool = (fl & FLAG_COOL_SUNLIT) !== 0;
               sMark = (fl & FLAG_MARKING) !== 0;
+              sPe1sDesert = allowPe1sDesertBand && (fl & FLAG_PE1S_DESERT) !== 0;
+              sPe1sMark = allowPe1sDesertBand && (fl & FLAG_PE1S_MARKING) !== 0;
             } else if (pIdx === -2) {
               const sRgb = sampleFromStore(store, z, sx, sy);
               if (!sRgb) continue;
@@ -4787,6 +5330,8 @@ function runCircularRadar(
               sWarmP = isWarmSunlitPavementColor(sLum, sRb, sChr);
               sCool = isCoolSunlitAsphaltColor(sLum, sRb);
               sMark = isRoadMarkingPixel(sr, sg, sb);
+              sPe1sDesert = allowPe1sDesertBand && isPe1sDesertAsphaltColor(sLum, sRb, sChr);
+              sPe1sMark = allowPe1sDesertBand && isPe1sDesertMarkingColor(sr, sg, sb);
             } else {
               continue;
             }
@@ -4805,8 +5350,9 @@ function runCircularRadar(
             const lNV = lNVRaw >= 0 ? lNVRaw : sLum;
             const isSmoothSample =
               sMark ||
+              sPe1sMark ||
               (Math.abs(sLum - lNV) <= 8.5 &&
-                (sDarkSepia || sWarm || sCool || (isConcreteRoad && sRb <= 22) || (sRb < 12 && sLum <= 168)));
+                (sDarkSepia || sWarm || sPe1sDesert || sCool || (isConcreteRoad && sRb <= 22) || (sRb < 12 && sLum <= 168)));
             laneAheadBehindTot++;
             if (isSmoothSample) laneAheadBehindSmooth++;
             if (Math.abs(vOff) >= 8.2) {
@@ -4894,6 +5440,7 @@ function runCircularRadar(
       const pLeftU = ev.leftBoundU - roadCenterShiftU;
       const pRightU = ev.rightBoundU - roadCenterShiftU;
       const warmFlag = Boolean(ev.hasWarmSunlitRoad) && ev.crossWidthM <= 11.5;
+      const pe1sFlag = allowPe1sDesertBand;
       const pK2 = ev.curveQuadU;
       paintPrimaryFn = (ovrZ?: number, ovrRx?: number, ovrRy?: number, ovrSc?: number) => {
         const pZ = ovrZ ?? paintZoom ?? z;
@@ -4915,7 +5462,8 @@ function runCircularRadar(
           rawTileData,
           isConcreteRoad,
           warmFlag,
-          pK2
+          pK2,
+          pe1sFlag
         );
       };
       if (allowPaint) {
@@ -5030,6 +5578,7 @@ interface SatRibbonResult {
   rightBoundU: number;
   curveQuadU: number;
   allowWarmSunlit: boolean;
+  allowPe1sDesert?: boolean;
   score: number;
 }
 
@@ -5045,7 +5594,8 @@ function findSatelliteRibbonAtAngle(
   osmCenterU?: number,
   isConcrete: boolean = false,
   maxDriftM: number = 9.5,
-  ribbonPatch?: SatPatchCache
+  ribbonPatch?: SatPatchCache,
+  allowPe1sDesert: boolean = false
 ): SatRibbonResult | null {
   const vx = -uy;
   const vy = ux;
@@ -5061,6 +5611,7 @@ function findSatelliteRibbonAtAngle(
   const gridValid = new Uint8Array(nu * nv);
   const gridFol = new Uint8Array(nu * nv);
   const gridWarm = new Uint8Array(nu * nv);
+  const gridPe1s = new Uint8Array(nu * nv);
   const gridLum = new Float32Array(nu * nv);
   const gridRb = new Float32Array(nu * nv);
   const maxRoadLum = isConcrete ? CONCRETE_MAX_LUM : ASPHALT_MAX_LUM;
@@ -5096,6 +5647,8 @@ function findSatelliteRibbonAtAngle(
         if (isDarkSepiaAsphaltColor(lum, rb)) fl |= FLAG_DARK_SEPIA;
         if (isWarmSunlitPavementColor(lum, rb, chr)) fl |= FLAG_WARM_SUNLIT;
         if (isCoolSunlitAsphaltColor(lum, rb)) fl |= FLAG_COOL_SUNLIT;
+        if (isPe1sDesertAsphaltColor(lum, rb, chr)) fl |= FLAG_PE1S_DESERT;
+        if (isPe1sDesertMarkingColor(r, g, b)) fl |= FLAG_PE1S_MARKING;
       } else {
         continue;
       }
@@ -5180,12 +5733,19 @@ function findSatelliteRibbonAtAngle(
         rb <= 17.0 &&
         Math.abs(lum - n2Lum) <= 6.8 &&
         (Math.abs(lum - nLum) <= 10.5 || isBandStripeOrDarkEdge);
-      const isRoadMark = (fl & FLAG_MARKING) !== 0;
+      const isSmoothPe1sDesert =
+        !isConcrete &&
+        allowPe1sDesert &&
+        ((fl & FLAG_PE1S_DESERT) !== 0 || ((fl & FLAG_WARM_SUNLIT) !== 0 && rb >= 17.0)) &&
+        Math.abs(lum - n2Lum) <= 5.0 &&
+        (Math.abs(lum - nLum) <= 8.5 || isBandStripeOrDarkEdge);
+      const isRoadMark = (fl & FLAG_MARKING) !== 0 || (allowPe1sDesert && (fl & FLAG_PE1S_MARKING) !== 0);
       const isBrightColdSand = !isConcrete && !isCoolSunlit && !isRoadMark && lum > 170 && rb <= 12;
-      const isWarmTalusRock = !isConcrete && lum >= 95 && rb >= 7.0 && !isDarkSepia && !isSmoothWarmSunlit;
-      if ((rb < 12 || isDarkSepia || isSmoothWarmSunlit || isRoadMark) && !isWarmTalusRock && !isBrightColdSand) {
+      const isWarmTalusRock = !isConcrete && lum >= 95 && rb >= 7.0 && !isDarkSepia && !isSmoothWarmSunlit && !isSmoothPe1sDesert;
+      if ((rb < 12 || isDarkSepia || isSmoothWarmSunlit || isSmoothPe1sDesert || isRoadMark) && !isWarmTalusRock && !isBrightColdSand) {
         gridOk[idx] = 1;
         if (isSmoothWarmSunlit) gridWarm[idx] = 1;
+        if (isSmoothPe1sDesert) gridPe1s[idx] = 1;
       }
     }
   }
@@ -5218,10 +5778,11 @@ function findSatelliteRibbonAtAngle(
   const effRb = new Float64Array(nu);
   const effFol = new Float64Array(nu);
   const effWarm = new Float64Array(nu);
+  const effPe1s = new Float64Array(nu);
 
   for (let ui = 0; ui < nu; ui++) {
     let nOk = 0, nFol = 0, nTot = 0, nL = 0, nR = 0;
-    let mOk = 0, mFol = 0, mTot = 0, mL = 0, mR = 0, mW = 0;
+    let mOk = 0, mFol = 0, mTot = 0, mL = 0, mR = 0, mW = 0, mP = 0;
     let aOk = 0, aFol = 0, aTot = 0, aL = 0, aR = 0;
     let bOk = 0, bFol = 0, bTot = 0, bL = 0, bR = 0;
 
@@ -5234,12 +5795,13 @@ function findSatelliteRibbonAtAngle(
       const lum = gridLum[idx];
       const rb = gridRb[idx];
       const w = gridWarm[idx];
+      const ps = gridPe1s[idx];
 
       if (Math.abs(v) <= 4.8) {
         nTot++; nOk += ok; nFol += fol; nL += lum; nR += rb;
       }
       if (Math.abs(v) <= 9.0) {
-        mTot++; mOk += ok; mFol += fol; mL += lum; mR += rb; mW += w;
+        mTot++; mOk += ok; mFol += fol; mL += lum; mR += rb; mW += w; mP += ps;
       }
       if (v >= 5.8) {
         aTot++; aOk += ok; aFol += fol; aL += lum; aR += rb;
@@ -5260,6 +5822,7 @@ function findSatelliteRibbonAtAngle(
       midLum[ui] = mL / mTot;
       midRb[ui] = mR / mTot;
       effWarm[ui] = mW / mTot;
+      effPe1s[ui] = mP / mTot;
     }
     if (aTot >= 5) {
       aheadPav[ui] = aOk / aTot;
@@ -5345,7 +5908,7 @@ function findSatelliteRibbonAtAngle(
   }
 
   const maxPlausibleWidthM = Math.min(13.2, Math.max(10.6, expectedWidthM + 3.2));
-  let bestBand: { leftU: number; rightU: number; curveQuadU: number; allowWarmSunlit: boolean; score: number } | null = null;
+  let bestBand: { leftU: number; rightU: number; curveQuadU: number; allowWarmSunlit: boolean; allowPe1sDesert: boolean; score: number } | null = null;
   let start = -1;
 
   for (let ui = 0; ui <= nu; ui++) {
@@ -5390,6 +5953,7 @@ function findSatelliteRibbonAtAngle(
           let sumRb = 0;
           let sumLum = 0;
           let sumWarm = 0;
+          let sumPe1s = 0;
           let darkBins = 0;
           let darkLumSum = 0;
           let litBins = 0;
@@ -5402,6 +5966,7 @@ function findSatelliteRibbonAtAngle(
             sumRb += effRb[k];
             sumLum += effLum[k];
             sumWarm += effWarm[k];
+            sumPe1s += effPe1s[k];
             if (isDarkSepiaAsphaltColor(effLum[k], effRb[k])) {
               sepiaBins++;
             }
@@ -5431,6 +5996,7 @@ function findSatelliteRibbonAtAngle(
           const avgRb = sumRb / nBins;
           const avgLum = sumLum / nBins;
           const warmFrac = sumWarm / nBins;
+          const pe1sFrac = sumPe1s / nBins;
           const sepiaFrac = sepiaBins / nBins;
           const darkBinFrac = darkBins / nBins;
           const darkBandMean = darkBins > 0 ? darkLumSum / darkBins : avgLum;
@@ -5474,16 +6040,25 @@ function findSatelliteRibbonAtAngle(
               endLumSplit);
           const bandMaxLum = isConcrete ? maxRoadLum : avgRb <= -13 ? 186 : maxRoadLum;
           const warmSunlitCandidate = !isConcrete && warmFrac >= 0.35 && avgLum >= 80 && avgLum <= 130 && avgRb <= 17.0;
+          const pe1sDesertCandidate =
+            !isConcrete &&
+            allowPe1sDesert &&
+            pe1sFrac >= 0.15 &&
+            pe1sFrac + warmFrac >= 0.55 &&
+            avgLum >= 90 &&
+            avgLum <= 134 &&
+            avgRb >= 22 &&
+            avgRb <= 40;
           const sepiaBandOk = !isConcrete && sepiaFrac >= 0.45 && avgLum <= 116 && avgRb <= 54 && avgPav >= 0.64;
           const plausibleAvgRb =
             avgLum >= 95
-              ? avgRb <= 6.5 || (avgLum <= 130 && avgRb <= 17.0 && avgPav >= 0.66) || sepiaBandOk
-              : avgRb <= 12 || isDarkSepiaAsphaltColor(avgLum, avgRb) || warmSunlitCandidate;
+              ? avgRb <= 6.5 || (avgLum <= 130 && avgRb <= 17.0 && avgPav >= 0.66) || sepiaBandOk || pe1sDesertCandidate
+              : avgRb <= 12 || isDarkSepiaAsphaltColor(avgLum, avgRb) || warmSunlitCandidate || pe1sDesertCandidate;
 
           if (!bandHasShadowSplit && aheadBandOk && behindBandOk && avgPav >= 0.60 && plausibleAvgRb && avgLum <= bandMaxLum) {
             let contrastOk = true;
             // Warm sunlit asphalt must stand out clearly against surrounding desert/terrain
-            if (!isConcrete && (avgRb > 23 || (warmSunlitCandidate && avgRb >= 7.5))) {
+            if (!isConcrete && (avgRb > 23 || (warmSunlitCandidate && avgRb >= 7.5) || pe1sDesertCandidate)) {
               let maxExtLum = 0;
               let maxExtRb = -99;
               let minExtPav = 1;
@@ -5736,7 +6311,14 @@ function findSatelliteRibbonAtAngle(
                 skewPenalty -
                 osmTieBreak;
               if (!bestBand || score > bestBand.score) {
-                bestBand = { leftU: lU, rightU: rU, curveQuadU, allowWarmSunlit: warmSunlitCandidate, score };
+                bestBand = {
+                  leftU: lU,
+                  rightU: rU,
+                  curveQuadU,
+                  allowWarmSunlit: warmSunlitCandidate,
+                  allowPe1sDesert: pe1sDesertCandidate,
+                  score,
+                };
               }
             }
           }
@@ -5754,6 +6336,7 @@ function findSatelliteRibbonAtAngle(
         rightBoundU: bestBand.rightU,
         curveQuadU: bestBand.curveQuadU,
         allowWarmSunlit: bestBand.allowWarmSunlit,
+        allowPe1sDesert: bestBand.allowPe1sDesert,
         score: bestBand.score,
       }
     : null;
@@ -5769,6 +6352,7 @@ function findSatelliteRibbonWithOsmHint(
   ribbonPatch?: SatPatchCache
 ): SatRibbonResult | null {
   const isConcrete = isConcreteSurface(osmHint?.surface);
+  const allowPe1sDesert = !isConcrete && isPe1sRouteHint(osmHint);
   const expectedWidthM = osmHint?.kind
     ? getPeruRoadCenterToEdgeM(osmHint.kind, osmHint.surface ? { surface: osmHint.surface } : undefined, false) * 2
     : PERU_REFERENCE_MEASUREMENT.carriagewayTotalWidthM;
@@ -5798,7 +6382,8 @@ function findSatelliteRibbonWithOsmHint(
         osmCenterU,
         isConcrete,
         maxDriftM,
-        sharedPatch
+        sharedPatch,
+        allowPe1sDesert
       );
       if (cand) {
         const adjScore = cand.score - Math.abs(d) * 0.22;
@@ -5929,13 +6514,18 @@ function detectViaAsfaltada(
   }
 
   // Guard: when tip IS inside OSM road corridor, do not let a drifting off-corridor visual band replace Step 3 OSM
+  // unless the tip itself sits on fractured rocky cliff terrain (shifted OSM corridor over cliff face).
   if (osmHint && osmHint.distM <= osmHint.halfM + 0.55) {
     const satCoversTip = satRibbon.leftBoundU - 0.35 <= 0 && 0 <= satRibbon.rightBoundU + 0.35;
     if (!satCoversTip) {
       const osmCenterU =
         satRibbon.ux * osmHint.ux + satRibbon.uy * osmHint.uy >= 0 ? -osmHint.signedOffM : osmHint.signedOffM;
       const satCenterU = (satRibbon.leftBoundU + satRibbon.rightBoundU) * 0.5;
-      if (Math.abs(satCenterU - osmCenterU) >= Math.max(2.6, osmHint.halfM * 0.6)) {
+      const tipOnRockyCliff =
+        !isConcrete &&
+        (isIsotropicFracturedRockyCliff(rawTileData, z, r.x, r.y, r.mpp, satRibbon.ux, satRibbon.uy, 2.6, 0, step2Patch) ||
+          isIsotropicCoolRockyTerrain(rawTileData, z, r.x, r.y, r.mpp, satRibbon.ux, satRibbon.uy, 2.6, 0, step2Patch));
+      if (!tipOnRockyCliff && Math.abs(satCenterU - osmCenterU) >= Math.max(2.6, osmHint.halfM * 0.6)) {
         return null;
       }
     }
@@ -5947,13 +6537,20 @@ function detectViaAsfaltada(
   const rightBoundU = satRibbon.rightBoundU;
   const curveQuadU = satRibbon.curveQuadU;
   let accepted = leftBoundU - 0.35 <= 0 && 0 <= rightBoundU + 0.35;
+  const allowPe1sStep2 = !isConcrete && isPe1sRouteHint(osmHint) && Boolean(satRibbon.allowPe1sDesert);
   if (accepted && !isConcrete) {
     // Reject drop pin sitting bare on sunlit hillside/dirt unless smooth asphalt appears ahead & behind along its lane
     const tipRgb = sampleFromStore(rawTileData, z, r.x, r.y);
     if (tipRgb) {
       const tipLum = 0.299 * tipRgb[0] + 0.587 * tipRgb[1] + 0.114 * tipRgb[2];
       const tipRb = tipRgb[0] - tipRgb[2];
-      if ((tipLum >= 118 && tipRb >= 13) || (tipLum >= 132 && !isCoolSunlitAsphaltColor(tipLum, tipRb))) {
+      const tipChr = Math.max(tipRgb[0], tipRgb[1], tipRgb[2]) - Math.min(tipRgb[0], tipRgb[1], tipRgb[2]);
+      const tipIsPe1s =
+        allowPe1sStep2 &&
+        (isPe1sDesertAsphaltColor(tipLum, tipRb, tipChr) ||
+          (isWarmSunlitPavementColor(tipLum, tipRb, tipChr) && tipRb >= 17.0) ||
+          isPe1sDesertMarkingColor(tipRgb[0], tipRgb[1], tipRgb[2]));
+      if (!tipIsPe1s && ((tipLum >= 118 && tipRb >= 13) || (tipLum >= 132 && !isCoolSunlitAsphaltColor(tipLum, tipRb)))) {
         const rvX = -rUy;
         const rvY = rUx;
         let laneAheadOk = 0, laneBehindOk = 0, laneAheadN = 0, laneBehindN = 0;
@@ -5965,10 +6562,15 @@ function detectViaAsfaltada(
           if (!sRgb) continue;
           const sLum = 0.299 * sRgb[0] + 0.587 * sRgb[1] + 0.114 * sRgb[2];
           const sRb = sRgb[0] - sRgb[2];
+          const sChr = Math.max(sRgb[0], sRgb[1], sRgb[2]) - Math.min(sRgb[0], sRgb[1], sRgb[2]);
           const isLaneAsph =
             !isGreenFoliage(sRgb[0], sRgb[1], sRgb[2]) &&
             (isDarkSepiaAsphaltColor(sLum, sRb) ||
               isCoolSunlitAsphaltColor(sLum, sRb) ||
+              (allowPe1sStep2 &&
+                (isPe1sDesertAsphaltColor(sLum, sRb, sChr) ||
+                  (isWarmSunlitPavementColor(sLum, sRb, sChr) && sRb >= 17.0) ||
+                  isPe1sDesertMarkingColor(sRgb[0], sRgb[1], sRgb[2]))) ||
               (sLum <= 118 && sRb <= 12) ||
               isRoadMarkingPixel(sRgb[0], sRgb[1], sRgb[2]));
           if (vOff > 0) {
@@ -6020,7 +6622,8 @@ function detectViaAsfaltada(
     isConcrete,
     { ux: rUx, uy: rUy, curveQuadU },
     !isConcrete || satRibbon.allowWarmSunlit,
-    step2Patch
+    step2Patch,
+    allowPe1sStep2
   );
   if (!confirmSat.confirmed) return null;
 
@@ -6075,7 +6678,8 @@ function detectViaAsfaltada(
         rawTileData,
         isConcrete,
         allowWarm,
-        curveQuadU
+        curveQuadU,
+        allowPe1sStep2
       );
     };
     if (paintMask) {
@@ -6168,11 +6772,16 @@ function applyPureOsmFallback(
 
   // Reject OSM contingency when tip sits on rough rocky warm hillside or dark cliff shadow / ditch near OSM margin
   if (accepted && !isConcrete) {
+    const allowPe1sOsm = isPe1sRouteHint(osmHint);
     const rvX = -rUy;
     const rvY = rUx;
     let hillTot = 0;
     let hillWarm = 0;
+    let hillWarmAnyLum = 0;
+    let hillDarkShadow = 0;
+    let hillWeakCool = 0;
     let hillRough = 0;
+    let hillLongRough = 0;
     for (let du = -2.4; du <= 2.4 + 1e-6; du += 1.2) {
       for (let dv = -2.4; dv <= 2.4 + 1e-6; dv += 1.2) {
         const fx = r.x + (rUx * du + rvX * dv) / r.mpp;
@@ -6191,9 +6800,22 @@ function applyPureOsmFallback(
           trb >= 13 &&
           !isDarkSepiaAsphaltColor(tLum, trb) &&
           !isCoolSunlitAsphaltColor(tLum, trb) &&
+          !(allowPe1sOsm &&
+            (isPe1sDesertAsphaltColor(tLum, trb, tChr) ||
+              (isWarmSunlitPavementColor(tLum, trb, tChr) && trb >= 17.0) ||
+              isPe1sDesertMarkingColor(tr, tg, tb))) &&
           !isWhiteLine
         ) {
           hillWarm++;
+        }
+        if (!isWhiteLine && trb >= 13) {
+          hillWarmAnyLum++;
+        }
+        if (!isWhiteLine && tLum < 65) {
+          hillDarkShadow++;
+        }
+        if (!isWhiteLine && trb > -24 && trb < 13) {
+          hillWeakCool++;
         }
         if (!isWhiteLine) {
           const nU1 = sampleFromStore(rawTileData, z, fx + rUx * (0.5 / r.mpp), fy + rUy * (0.5 / r.mpp));
@@ -6202,17 +6824,34 @@ function applyPureOsmFallback(
           const lU1 = nU1 ? 0.299 * nU1[0] + 0.587 * nU1[1] + 0.114 * nU1[2] : tLum;
           const lU2 = nU2 ? 0.299 * nU2[0] + 0.587 * nU2[1] + 0.114 * nU2[2] : tLum;
           const lV1 = nV1 ? 0.299 * nV1[0] + 0.587 * nV1[1] + 0.114 * nV1[2] : tLum;
-          const maxJ = Math.max(Math.abs(tLum - lU1), Math.abs(tLum - lU2), Math.abs(tLum - lV1));
+          const vJump = Math.abs(tLum - lV1);
+          const maxJ = Math.max(Math.abs(tLum - lU1), Math.abs(tLum - lU2), vJump);
           if (maxJ > 11.8) hillRough++;
+          if (vJump > 11.8) hillLongRough++;
         }
       }
     }
-    if (hillTot >= 9 && hillWarm / hillTot >= 0.60 && hillRough / hillTot >= 0.40) {
+    const isRoughCoolCliff =
+      hillRough / hillTot >= 0.65 &&
+      hillLongRough / hillTot >= 0.40 &&
+      hillWeakCool / hillTot >= 0.60;
+    const isRoughFracturedRockCliff =
+      hillRough / hillTot >= 0.72 &&
+      hillLongRough / hillTot >= 0.48 &&
+      (hillWarmAnyLum / hillTot >= 0.55 || hillDarkShadow / hillTot >= 0.20);
+    if (
+      hillTot >= 9 &&
+      ((hillWarm / hillTot >= 0.60 && hillRough / hillTot >= 0.40) ||
+        isRoughCoolCliff ||
+        isRoughFracturedRockCliff)
+    ) {
       accepted = false;
     }
     if (
       accepted &&
-      isMottledScrubTerrain(rawTileData, z, r.x, r.y, r.mpp, rUx, rUy, Math.max(-4.5, leftBoundU), Math.min(4.5, rightBoundU))
+      (isMottledScrubTerrain(rawTileData, z, r.x, r.y, r.mpp, rUx, rUy, Math.max(-4.5, leftBoundU), Math.min(4.5, rightBoundU)) ||
+        isIsotropicCoolRockyTerrain(rawTileData, z, r.x, r.y, r.mpp, rUx, rUy, 2.6, 0) ||
+        isIsotropicFracturedRockyCliff(rawTileData, z, r.x, r.y, r.mpp, rUx, rUy, 2.6, 0))
     ) {
       accepted = false;
     }
@@ -6534,6 +7173,34 @@ function evaluateSingleBranch(
       step2Res = detectViaAsfaltada(r, z, activeOsmHint, cCode, false, paintBranchRibbon);
     }
 
+    const tryWideShifted3LinesProbe = (): CircularRadarOutput | null => {
+      if (
+        !activeOsmHint ||
+        isConcreteSurface(activeOsmHint.surface) ||
+        activeOsmHint.branchLocked ||
+        (!isIsotropicFracturedRockyCliff(rawTileData, z, r.x, r.y, r.mpp, activeOsmHint.ux, activeOsmHint.uy, 2.6, 0) &&
+          !isIsotropicCoolRockyTerrain(rawTileData, z, r.x, r.y, r.mpp, activeOsmHint.ux, activeOsmHint.uy, 2.6, 0))
+      ) {
+        return null;
+      }
+      const probeOut = runCircularRadar(
+        rawTileData,
+        r.x,
+        r.y,
+        z,
+        r.mpp,
+        cCode,
+        false,
+        activeOsmHint,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        true
+      );
+      return probeOut.roadConfirmed && probeOut.pattern === '3_lines' && !probeOut.accepted ? probeOut : null;
+    };
+
     if (step2Res && step2Res.satRibbonConfirmed && (allowStep2FromZeroPaso1 || step2Res.accepted)) {
       if (paintMask) {
         step2Res.paintMaskFn?.();
@@ -6544,15 +7211,26 @@ function evaluateSingleBranch(
       excessM = step2Res.excessM;
       confidence = step2Res.confidence;
     } else if (gHasPattern && gRank >= eRank) {
-      // Mantener Paso 1 (p. ej. 3_lines claro con gota realmente en berma/tierra fuera de borde)
-      accepted = googleOut.accepted;
-      radar = googleOut.radar!;
-      corridorPolygon = googleOut.corridorPolygon;
-      excessM = googleOut.excessM;
-      confidence =
-        (eHasPattern && esriOut!.accepted === googleOut.accepted) || osmClose === googleOut.accepted ? 'alta' : 'media';
-      if (paintMask) {
-        googleOut.paintMaskFn?.();
+      // If drop pin sits on fractured cliff rock and Paso 1 only saw a partial off-road band (e.g. 2_lines),
+      // probe wider to recover the complete displaced 3_lines carriageway.
+      const wideHit = !googleOut.accepted && gRank < 3 ? tryWideShifted3LinesProbe() : null;
+      if (wideHit && wideHit.radar) {
+        accepted = false;
+        radar = wideHit.radar;
+        corridorPolygon = wideHit.corridorPolygon;
+        excessM = wideHit.excessM;
+        confidence = 'alta';
+      } else {
+        // Mantener Paso 1 (p. ej. 3_lines claro con gota realmente en berma/tierra fuera de borde)
+        accepted = googleOut.accepted;
+        radar = googleOut.radar!;
+        corridorPolygon = googleOut.corridorPolygon;
+        excessM = googleOut.excessM;
+        confidence =
+          (eHasPattern && esriOut!.accepted === googleOut.accepted) || osmClose === googleOut.accepted ? 'alta' : 'media';
+        if (paintMask) {
+          googleOut.paintMaskFn?.();
+        }
       }
     } else if (eHasPattern && esriOut?.radar) {
       accepted = esriOut.accepted;
@@ -6564,13 +7242,23 @@ function evaluateSingleBranch(
         esriOut.paintMaskFn?.(z, r.x, r.y, r.mpp);
       }
     } else if (!googleOut.tipRejectedOffRoad && activeOsmHint) {
-      // PASO 3: Contingencia OSM pura (último recurso cuando ni Paso 1 ni Paso 2 detectan la vía)
-      const step3Res = applyPureOsmFallback(r, z, activeOsmHint, cCode, paintMask);
-      accepted = step3Res.accepted;
-      radar = step3Res.radar;
-      corridorPolygon = step3Res.corridorPolygon;
-      excessM = step3Res.excessM;
-      confidence = step3Res.confidence;
+      // Targeted wide shifted 3_lines probe when drop pin lands on fractured cliff rock beside a displaced OSM corridor
+      const wideHit = tryWideShifted3LinesProbe();
+      if (wideHit && wideHit.radar) {
+        accepted = false;
+        radar = wideHit.radar;
+        corridorPolygon = wideHit.corridorPolygon;
+        excessM = wideHit.excessM;
+        confidence = 'alta';
+      } else {
+        // PASO 3: Contingencia OSM pura (último recurso cuando ni Paso 1 ni Paso 2 detectan la vía)
+        const step3Res = applyPureOsmFallback(r, z, activeOsmHint, cCode, paintMask);
+        accepted = step3Res.accepted;
+        radar = step3Res.radar;
+        corridorPolygon = step3Res.corridorPolygon;
+        excessM = step3Res.excessM;
+        confidence = step3Res.confidence;
+      }
     } else {
       accepted = false;
       radar = googleOut.radar!;
@@ -6711,6 +7399,8 @@ function processSatRow(
           surface: W.surface,
           junction: W.junction,
           wayId: W.id,
+          name: W.name || undefined,
+          ref: W.ref || undefined,
         };
 
         if (distM <= 36.0) {

@@ -40,6 +40,7 @@ import { clearRasterCache, runRasterAnalysis } from './utils/rasterAnalysis';
 import { computeOsmDistances, runOsmAnalysis } from './utils/overpassAnalysis';
 import { clearSatelliteCache, recomputeSatWithCorridor, runSatelliteAnalysis } from './utils/satelliteAnalysis';
 import { createSampleDataset } from './data/samplePoints';
+import transmdicasLogo from './assets/transmdicas-logo.png';
 import { MapPanel } from './components/MapPanel';
 import { DataTablePanel } from './components/DataTablePanel';
 import { ColumnMapperModal } from './components/ColumnMapperModal';
@@ -605,7 +606,7 @@ export default function App() {
         <div className="max-w-[1380px] mx-auto px-6 h-16 flex items-center justify-between gap-4 lg:gap-8">
           <div className="flex items-center gap-3 min-w-0">
             <img
-              src="/assets/aistudio/transmdicasV2.df29f04d9a8960ee0ce3_de21b832.png"
+              src={transmdicasLogo}
               alt="Transmdicas S.R.L."
               className="h-8 w-auto object-contain shrink-0 dark:bg-white/95 dark:px-1.5 dark:py-0.5 dark:rounded"
             />
@@ -731,7 +732,7 @@ export default function App() {
             <div className="max-w-2xl mx-auto text-center">
               <div className="flex justify-center mb-4">
                 <img
-                  src="/assets/aistudio/transmdicasV2.df29f04d9a8960ee0ce3_de21b832.png"
+                  src={transmdicasLogo}
                   alt="Transmdicas S.R.L."
                   className="h-14 sm:h-16 w-auto object-contain dark:bg-white/95 dark:px-3 dark:py-1.5 dark:rounded-lg"
                 />
@@ -1226,7 +1227,7 @@ export default function App() {
                         { key: 'local' as RoadGroup, label: 'Locales', color: '#94a3b8' },
                         { key: 'svc' as RoadGroup, label: 'Servicio', color: '#6b7280' },
                       ].map((g) => (
-                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <label key={g.key} className="inline-flex items-center gap-1.5 cursor-pointer">
                         <input
                           type="checkbox"
                           checked={enabledGroups[g.key]}

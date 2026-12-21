@@ -4631,3 +4631,719 @@ test('Regression v1.16 image_8d61cde8: tight curved Panamericana Sur (1S) detect
   }
 });
 
+test('Regression v1.17 image_fe8a5ed6: 1S Panamericana Sur continuous centerline in dark sepia detects 3_lines across z19/z20 and rejects shoulders', () => {
+  const filePath = path.join(process.cwd(), 'public', 'assets', 'aistudio', 'image_fe8a5ed6.png');
+  const buf = fs.readFileSync(filePath);
+  let off = 8;
+  let w = 0;
+  let h = 0;
+  let colType = 6;
+  const idat: Buffer[] = [];
+  while (off < buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString('ascii', off + 4, off + 8);
+    const data = buf.subarray(off + 8, off + 8 + len);
+    if (type === 'IHDR') {
+      w = data.readUInt32BE(0);
+      h = data.readUInt32BE(4);
+      colType = data[9];
+    } else if (type === 'IDAT') {
+      idat.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+    off += 12 + len;
+  }
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const bpp = colType === 6 ? 4 : colType === 2 ? 3 : 4;
+  const stride = w * bpp;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const prev = new Uint8Array(stride);
+  const cur = new Uint8Array(stride);
+  let p = 0;
+  for (let y = 0; y < h; y++) {
+    const filter = raw[p++];
+    for (let i = 0; i < stride; i++) {
+      const x = raw[p++];
+      const a = i >= bpp ? cur[i - bpp] : 0;
+      const b = prev[i];
+      const c = i >= bpp ? prev[i - bpp] : 0;
+      let val = x;
+      if (filter === 1) val = (x + a) & 255;
+      else if (filter === 2) val = (x + b) & 255;
+      else if (filter === 3) val = (x + ((a + b) >> 1)) & 255;
+      else if (filter === 4) {
+        const pr = a + b - c;
+        const pa = Math.abs(pr - a);
+        const pb = Math.abs(pr - b);
+        const pc = Math.abs(pr - c);
+        val = (x + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c)) & 255;
+      }
+      cur[i] = val;
+    }
+    for (let x = 0; x < w; x++) {
+      rgba[(y * w + x) * 4] = cur[x * bpp];
+      rgba[(y * w + x) * 4 + 1] = cur[x * bpp + 1];
+      rgba[(y * w + x) * 4 + 2] = cur[x * bpp + 2];
+      rgba[(y * w + x) * 4 + 3] = 255;
+    }
+    prev.set(cur);
+  }
+
+  const lat = -14.0;
+  const lon = -75.77;
+  const mPerDegLat = 110574;
+  const mPerDegLon = 111320 * Math.cos((lat * Math.PI) / 180);
+  const srcMpp = 0.116;
+  const scalePxPerM = 1 / srcMpp;
+  const th = (121.58 * Math.PI) / 180;
+  const ux = Math.cos(th);
+  const uy = Math.sin(th);
+  const vx = -uy;
+  const vy = ux;
+  const anchors = [
+    { name: 'x450', cx: 450, cy: 302.5 },
+    { name: 'x480', cx: 480, cy: 320.5 },
+  ];
+  const offsets = [-5.5, -2.0, 0, 0.9, 1.8, 2.5, 5.5];
+
+  for (const anchor of anchors) {
+    for (const z of [19, 20]) {
+      const sc = mpp(lat, z);
+      const [crx, cry] = proj(lat, lon, z);
+      for (const uOff of offsets) {
+        const expectInside = Math.abs(uOff) <= 3.0;
+        const pinLat = lat - (uOff * uy) / mPerDegLat;
+        const pinLon = lon + (uOff * ux) / mPerDegLon;
+        for (const useOsm of [false, true]) {
+          clearSatelliteCache();
+          const tx0 = Math.floor(crx / 256) - 1;
+          const ty0 = Math.floor(cry / 256) - 1;
+          for (let dy = 0; dy < 3; dy++) {
+            for (let dx = 0; dx < 3; dx++) {
+              const tx = tx0 + dx;
+              const ty = ty0 + dy;
+              const tile = new Uint8ClampedArray(256 * 256 * 4);
+              for (let py = 0; py < 256; py++) {
+                for (let px = 0; px < 256; px++) {
+                  const wx = tx * 256 + px + 0.5;
+                  const wy = ty * 256 + py + 0.5;
+                  const uM = (wx - crx) * sc * ux + (wy - cry) * sc * uy;
+                  const vM = (wx - crx) * sc * vx + (wy - cry) * sc * vy;
+                  const uPx = uM * scalePxPerM;
+                  const S = 32;
+                  const per = 4 * S;
+                  let m = (((vM * scalePxPerM + S) % per) + per) % per;
+                  if (m > 2 * S) m = per - m;
+                  const vPx = m - S;
+                  const sx = Math.max(0, Math.min(w - 1, Math.round(anchor.cx + ux * uPx + vx * vPx)));
+                  const sy = Math.max(0, Math.min(h - 1, Math.round(anchor.cy + uy * uPx + vy * vPx)));
+                  const si = (sy * w + sx) * 4;
+                  const di = (py * 256 + px) * 4;
+                  tile[di] = rgba[si];
+                  tile[di + 1] = rgba[si + 1];
+                  tile[di + 2] = rgba[si + 2];
+                  tile[di + 3] = 255;
+                }
+              }
+              registerRawSatTileForTest(`${z}/${tx}/${ty}`, tile);
+            }
+          }
+
+          const label = `${anchor.name} z=${z} u=${uOff} ${useOsm ? 'OSM' : 'VIS'}`;
+          const pt = makePoint(31000, pinLat, pinLon, label);
+          const way = makeStraightWay(
+            31001,
+            lat - (-40 * vy) / mPerDegLat,
+            lon + (-40 * vx) / mPerDegLon,
+            lat - (40 * vy) / mPerDegLat,
+            lon + (40 * vx) / mPerDegLon,
+            { highway: 'trunk', name: 'Panamericana Sur', ref: '1S', half: '5.2' }
+          );
+          const ways = useOsm ? [way] : [];
+          if (useOsm) computeOsmDistances([pt], ways, ALL_GROUPS, ALL_COLORS);
+          computeSatDistances([pt], z, useOsm, ways, ALL_GROUPS, ALL_COLORS);
+          classifyPoints([pt], 0, 'sat', false);
+
+          assert.equal(pt.satInside, expectInside, `Expected satInside=${expectInside} for ${label}`);
+          assert.equal(pt.inside, expectInside, `Expected inside=${expectInside} for ${label}`);
+
+          let painted = 0;
+          for (const [key, tile] of Object.entries(satTileData)) {
+            if (!tile?.bits || !key.startsWith(`${z}/`)) continue;
+            for (let i = 0; i < tile.bits.length; i++) {
+              if (tile.bits[i] !== 0) painted++;
+            }
+          }
+
+          let maxAbsDotU = 0;
+          let dotsOutside = 0;
+          for (const dp of pt.satRadar?.centerlinePts ?? []) {
+            const dotU = (dp[1] - lon) * mPerDegLon * ux - (dp[0] - lat) * mPerDegLat * uy;
+            if (Math.abs(dotU) > maxAbsDotU) maxAbsDotU = Math.abs(dotU);
+            if (Math.abs(dotU) > 4.15) dotsOutside++;
+          }
+
+          if (expectInside) {
+            assert.equal(pt.satRadar?.pattern, '3_lines', `Expected 3_lines for ${label}, got ${pt.satRadar?.pattern}`);
+            assert.ok(painted > 0, `Expected painted mask on ${label}`);
+            assert.ok((pt.satRadar?.centerlinePts.length ?? 0) >= 12, `Expected >=12 dots for ${label}`);
+            assert.ok(maxAbsDotU <= 4.15, `Expected dots centered on road for ${label}, got max |u|=${maxAbsDotU.toFixed(2)}`);
+          } else {
+            assert.equal(painted, 0, `Expected 0 painted pixels on off-road ${label}`);
+            assert.equal(dotsOutside, 0, `Expected 0 off-road dots on rejected ${label}, got ${dotsOutside} (max |u|=${maxAbsDotU.toFixed(2)})`);
+          }
+        }
+      }
+    }
+  }
+});
+
+test('Regression v1.18 image_b1f083c5: cool-blue PE-1S detects 3_lines cleanly (<=8.6m) and rejects fractured grey-blue rocky cliff & gravel berm across z19/z20', () => {
+  const filePath = path.join(process.cwd(), 'public', 'assets', 'aistudio', 'image_b1f083c5.png');
+  const buf = fs.readFileSync(filePath);
+  let off = 8;
+  let w = 0;
+  let h = 0;
+  let colType = 6;
+  const idat: Buffer[] = [];
+  while (off < buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString('ascii', off + 4, off + 8);
+    const data = buf.subarray(off + 8, off + 8 + len);
+    if (type === 'IHDR') {
+      w = data.readUInt32BE(0);
+      h = data.readUInt32BE(4);
+      colType = data[9];
+    } else if (type === 'IDAT') {
+      idat.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+    off += 12 + len;
+  }
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const bpp = colType === 6 ? 4 : colType === 2 ? 3 : 4;
+  const stride = w * bpp;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const prev = new Uint8Array(stride);
+  const cur = new Uint8Array(stride);
+  let p = 0;
+  for (let y = 0; y < h; y++) {
+    const filter = raw[p++];
+    for (let i = 0; i < stride; i++) {
+      const x = raw[p++];
+      const a = i >= bpp ? cur[i - bpp] : 0;
+      const b = prev[i];
+      const c = i >= bpp ? prev[i - bpp] : 0;
+      let val = x;
+      if (filter === 1) val = (x + a) & 255;
+      else if (filter === 2) val = (x + b) & 255;
+      else if (filter === 3) val = (x + ((a + b) >> 1)) & 255;
+      else if (filter === 4) {
+        const pr = a + b - c;
+        const pa = Math.abs(pr - a);
+        const pb = Math.abs(pr - b);
+        const pc = Math.abs(pr - c);
+        val = (x + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c)) & 255;
+      }
+      cur[i] = val;
+    }
+    for (let x = 0; x < w; x++) {
+      rgba[(y * w + x) * 4] = cur[x * bpp];
+      rgba[(y * w + x) * 4 + 1] = cur[x * bpp + 1];
+      rgba[(y * w + x) * 4 + 2] = cur[x * bpp + 2];
+      rgba[(y * w + x) * 4 + 3] = 255;
+    }
+    prev.set(cur);
+  }
+
+  const lat = -16.5;
+  const lon = -71.5;
+  const mPerDegLat = 110574;
+  const mPerDegLon = 111320 * Math.cos((lat * Math.PI) / 180);
+  const srcMpp = 0.106;
+  const scalePxPerM = 1 / srcMpp;
+  const th = (126.71 * Math.PI) / 180;
+  const ux = Math.cos(th);
+  const uy = Math.sin(th);
+  const vx = -uy;
+  const vy = ux;
+
+  const cases = [
+    { name: 'road_220_u0', cx: 220, cy: 153.5, uOff: 0, expectInside: true },
+    { name: 'road_220_u-5.5', cx: 220, cy: 153.5, uOff: -5.5, expectInside: false },
+    { name: 'road_220_u-7.5', cx: 220, cy: 153.5, uOff: -7.5, expectInside: false },
+    { name: 'CLIFF_500_y150', cx: 500, cy: 150, uOff: 0, expectInside: false },
+    { name: 'CLIFF_500_y175', cx: 500, cy: 175, uOff: 0, expectInside: false },
+    { name: 'CLIFF_500_y195', cx: 500, cy: 195, uOff: 0, expectInside: false },
+    { name: 'CLIFF_500_y215', cx: 500, cy: 215, uOff: 0, expectInside: false },
+  ];
+
+  for (const c of cases) {
+    for (const z of [19, 20]) {
+      const sc = mpp(lat, z);
+      const [crx, cry] = proj(lat, lon, z);
+      const pinLat = lat - (c.uOff * uy) / mPerDegLat;
+      const pinLon = lon + (c.uOff * ux) / mPerDegLon;
+      for (const useOsm of [false, true]) {
+        clearSatelliteCache();
+        const tx0 = Math.floor(crx / 256) - 1;
+        const ty0 = Math.floor(cry / 256) - 1;
+        for (let dy = 0; dy < 3; dy++) {
+          for (let dx = 0; dx < 3; dx++) {
+            const tx = tx0 + dx;
+            const ty = ty0 + dy;
+            const tile = new Uint8ClampedArray(256 * 256 * 4);
+            for (let py = 0; py < 256; py++) {
+              for (let px = 0; px < 256; px++) {
+                const wx = tx * 256 + px + 0.5;
+                const wy = ty * 256 + py + 0.5;
+                const uM = (wx - crx) * sc * ux + (wy - cry) * sc * uy;
+                const vM = (wx - crx) * sc * vx + (wy - cry) * sc * vy;
+                const uPx = uM * scalePxPerM;
+                const S = 45;
+                const per = 4 * S;
+                let m = (((vM * scalePxPerM + S) % per) + per) % per;
+                if (m > 2 * S) m = per - m;
+                const vPx = m - S;
+                const sx = Math.max(0, Math.min(w - 1, Math.round(c.cx + ux * uPx + vx * vPx)));
+                const sy = Math.max(0, Math.min(h - 1, Math.round(c.cy + uy * uPx + vy * vPx)));
+                const si = (sy * w + sx) * 4;
+                const di = (py * 256 + px) * 4;
+                tile[di] = rgba[si];
+                tile[di + 1] = rgba[si + 1];
+                tile[di + 2] = rgba[si + 2];
+                tile[di + 3] = 255;
+              }
+            }
+            registerRawSatTileForTest(`${z}/${tx}/${ty}`, tile);
+          }
+        }
+
+        const label = `${c.name} z=${z} ${useOsm ? 'OSM' : 'VIS'}`;
+        const pt = makePoint(32000, pinLat, pinLon, label);
+        const way = makeStraightWay(
+          32001,
+          lat - (-40 * vy) / mPerDegLat,
+          lon + (-40 * vx) / mPerDegLon,
+          lat - (40 * vy) / mPerDegLat,
+          lon + (40 * vx) / mPerDegLon,
+          { highway: 'trunk', name: 'Panamericana Sur', ref: '1S', half: '5.2' }
+        );
+        const ways = useOsm ? [way] : [];
+        if (useOsm) computeOsmDistances([pt], ways, ALL_GROUPS, ALL_COLORS);
+        computeSatDistances([pt], z, useOsm, ways, ALL_GROUPS, ALL_COLORS);
+        classifyPoints([pt], 0, 'sat', false);
+
+        assert.equal(pt.satInside, c.expectInside, `Expected satInside=${c.expectInside} for ${label}`);
+        assert.equal(pt.inside, c.expectInside, `Expected inside=${c.expectInside} for ${label}`);
+
+        let painted = 0;
+        for (const [key, tile] of Object.entries(satTileData)) {
+          if (!tile?.bits || !key.startsWith(`${z}/`)) continue;
+          for (let i = 0; i < tile.bits.length; i++) {
+            if (tile.bits[i] !== 0) painted++;
+          }
+        }
+
+        if (c.expectInside) {
+          assert.equal(pt.satRadar?.pattern, '3_lines', `Expected 3_lines for ${label}, got ${pt.satRadar?.pattern}`);
+          assert.ok((pt.satRadar?.crossWidthM ?? 99) <= 8.6, `Expected width <= 8.6m for ${label}, got ${pt.satRadar?.crossWidthM}`);
+          assert.ok(painted > 0, `Expected painted mask on ${label}`);
+        } else {
+          assert.equal(painted, 0, `Expected 0 painted pixels on rejected ${label}`);
+        }
+      }
+    }
+  }
+});
+
+test('Regression v1.19 image_9ec78793: isolated PE-1S desert-olive-grey tolerance detects sunlit 1S across z19/z20, rejects desert sand, and leaves non-1S/VIS untouched', () => {
+  const filePath = path.join(process.cwd(), 'public', 'assets', 'aistudio', 'image_9ec78793.png');
+  const buf = fs.readFileSync(filePath);
+  let off = 8;
+  let w = 0;
+  let h = 0;
+  let colType = 6;
+  const idatChunks: Buffer[] = [];
+  while (off + 8 <= buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString('ascii', off + 4, off + 8);
+    const chunk = buf.subarray(off + 8, off + 8 + len);
+    if (type === 'IHDR') {
+      w = chunk.readUInt32BE(0);
+      h = chunk.readUInt32BE(4);
+      colType = chunk[9];
+    } else if (type === 'IDAT') {
+      idatChunks.push(chunk);
+    } else if (type === 'IEND') {
+      break;
+    }
+    off += 12 + len;
+  }
+  const bpp = colType === 6 ? 4 : 3;
+  const stride = w * bpp;
+  const raw = zlib.inflateSync(Buffer.concat(idatChunks));
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const prev = new Uint8Array(stride);
+  const cur = new Uint8Array(stride);
+  const paeth = (a: number, b: number, c: number) => {
+    const p = a + b - c;
+    const pa = Math.abs(p - a);
+    const pb = Math.abs(p - b);
+    const pc = Math.abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+  };
+  for (let y = 0; y < h; y++) {
+    const f = raw[y * (stride + 1)];
+    for (let i = 0; i < stride; i++) {
+      const xByte = raw[y * (stride + 1) + 1 + i];
+      const a = i >= bpp ? cur[i - bpp] : 0;
+      const b = prev[i];
+      const c = i >= bpp ? prev[i - bpp] : 0;
+      let val = xByte;
+      if (f === 1) val = (xByte + a) & 255;
+      else if (f === 2) val = (xByte + b) & 255;
+      else if (f === 3) val = (xByte + ((a + b) >> 1)) & 255;
+      else if (f === 4) val = (xByte + paeth(a, b, c)) & 255;
+      cur[i] = val;
+    }
+    for (let x = 0; x < w; x++) {
+      const si = x * bpp;
+      const di = (y * w + x) * 4;
+      rgba[di] = cur[si];
+      rgba[di + 1] = cur[si + 1];
+      rgba[di + 2] = cur[si + 2];
+      rgba[di + 3] = 255;
+    }
+    prev.set(cur);
+  }
+
+  const lat = -16.25;
+  const lon = -73.4;
+  const mPerDegLat = 110574;
+  const mPerDegLon = 111320 * Math.cos((lat * Math.PI) / 180);
+  const srcMpp = 0.115;
+  const scalePxPerM = 1 / srcMpp;
+  const th = (112.67 * Math.PI) / 180;
+  const ux = Math.cos(th);
+  const uy = Math.sin(th);
+  const vx = -uy;
+  const vy = ux;
+  const anchors = [
+    { name: 'road_480', cx: 480, cy: 230.5 },
+    { name: 'road_660', cx: 660, cy: 304.5 },
+  ];
+
+  const loadTilesForAnchor = (z: number, cx: number, cy: number) => {
+    clearSatelliteCache();
+    const sc = mpp(lat, z);
+    const [crx, cry] = proj(lat, lon, z);
+    const tx0 = Math.floor(crx / 256) - 1;
+    const ty0 = Math.floor(cry / 256) - 1;
+    for (let dy = 0; dy < 3; dy++) {
+      for (let dx = 0; dx < 3; dx++) {
+        const tx = tx0 + dx;
+        const ty = ty0 + dy;
+        const tile = new Uint8ClampedArray(256 * 256 * 4);
+        for (let py = 0; py < 256; py++) {
+          for (let px = 0; px < 256; px++) {
+            const wx = tx * 256 + px + 0.5;
+            const wy = ty * 256 + py + 0.5;
+            const uM = (wx - crx) * sc * ux + (wy - cry) * sc * uy;
+            const vM = (wx - crx) * sc * vx + (wy - cry) * sc * vy;
+            const uPx = uM * scalePxPerM;
+            const S = 32;
+            const per = 4 * S;
+            let m = (((vM * scalePxPerM + S) % per) + per) % per;
+            if (m > 2 * S) m = per - m;
+            const vPx = m - S;
+            const sx = Math.max(0, Math.min(w - 1, Math.round(cx + ux * uPx + vx * vPx)));
+            const sy = Math.max(0, Math.min(h - 1, Math.round(cy + uy * uPx + vy * vPx)));
+            const si = (sy * w + sx) * 4;
+            const di = (py * 256 + px) * 4;
+            tile[di] = rgba[si];
+            tile[di + 1] = rgba[si + 1];
+            tile[di + 2] = rgba[si + 2];
+            tile[di + 3] = 255;
+          }
+        }
+        registerRawSatTileForTest(`${z}/${tx}/${ty}`, tile);
+      }
+    }
+  };
+
+  const countPainted = (z: number): number => {
+    let painted = 0;
+    for (const [key, tile] of Object.entries(satTileData)) {
+      if (!tile?.bits || !key.startsWith(`${z}/`)) continue;
+      for (let i = 0; i < tile.bits.length; i++) {
+        if (tile.bits[i] !== 0) painted++;
+      }
+    }
+    return painted;
+  };
+
+  // 1) PE-1S OSM mode: detect on-road points via Step 1 or Step 2 and reject desert sand flanks
+  for (const anchor of anchors) {
+    for (const z of [19, 20]) {
+      for (const uOff of [-6.0, -2.5, 0, 2.5, 6.0]) {
+        const expectInside = Math.abs(uOff) <= 3.0;
+        loadTilesForAnchor(z, anchor.cx, anchor.cy);
+        const pinLat = lat - (uOff * uy) / mPerDegLat;
+        const pinLon = lon + (uOff * ux) / mPerDegLon;
+        const pt = makePoint(33000, pinLat, pinLon, `${anchor.name} z=${z} u=${uOff} 1S`);
+        const way = makeStraightWay(
+          33001,
+          lat - (-60 * vy) / mPerDegLat,
+          lon + (-60 * vx) / mPerDegLon,
+          lat - (60 * vy) / mPerDegLat,
+          lon + (60 * vx) / mPerDegLon,
+          { highway: 'trunk', name: 'Panamericana Sur', ref: '1S', half: '5.2' }
+        );
+        computeOsmDistances([pt], [way], ALL_GROUPS, ALL_COLORS);
+        computeSatDistances([pt], z, true, [way], ALL_GROUPS, ALL_COLORS);
+        classifyPoints([pt], 0, 'sat', false);
+        const label = `${anchor.name} z=${z} u=${uOff} 1S`;
+        assert.equal(pt.satInside, expectInside, `Expected satInside=${expectInside} for ${label}`);
+        assert.equal(pt.inside, expectInside, `Expected inside=${expectInside} for ${label}`);
+        const painted = countPainted(z);
+        if (expectInside) {
+          assert.ok(
+            pt.satRadar?.stepUsed === 1 || pt.satRadar?.stepUsed === 2,
+            `Expected Step 1 or 2 real detection on ${label}, got step=${pt.satRadar?.stepUsed}`
+          );
+          assert.ok(painted > 0, `Expected painted mask on ${label}`);
+        } else {
+          assert.equal(painted, 0, `Expected 0 painted pixels on desert sand ${label}`);
+        }
+      }
+    }
+  }
+
+  // 2) Isolation check: non-1S route must NOT activate the separate PE-1S tolerance
+  loadTilesForAnchor(19, 480, 230.5);
+  const non1sPt = makePoint(33010, lat, lon, 'road_480 z=19 NON-1S');
+  const non1sWay = makeStraightWay(
+    33011,
+    lat - (-60 * vy) / mPerDegLat,
+    lon + (-60 * vx) / mPerDegLon,
+    lat - (60 * vy) / mPerDegLat,
+    lon + (60 * vx) / mPerDegLon,
+    { highway: 'trunk', name: 'Carretera Central', ref: '22', half: '5.2' }
+  );
+  computeOsmDistances([non1sPt], [non1sWay], ALL_GROUPS, ALL_COLORS);
+  computeSatDistances([non1sPt], 19, true, [non1sWay], ALL_GROUPS, ALL_COLORS);
+  assert.equal(
+    non1sPt.satRadar?.stepUsed,
+    3,
+    'Non-1S route must not use isolated PE-1S tolerance in Step 1/2'
+  );
+
+  // 3) Isolation check: VIS (no OSM hint) must remain untouched
+  loadTilesForAnchor(19, 480, 230.5);
+  const visPt = makePoint(33012, lat, lon, 'road_480 z=19 VIS');
+  computeSatDistances([visPt], 19, false, [], ALL_GROUPS, ALL_COLORS);
+  assert.equal(visPt.satInside, false, 'VIS mode without 1S hint must stay untouched');
+  assert.equal(countPainted(19), 0, 'VIS mode without 1S hint must paint 0 pixels');
+});
+
+test('Regression v1.20 image_02ea9b7c: fractured brown/shadowed coastal cliff is rejected in Step 3 (1S and non-1S) and shifted 3_lines road (~7.6..14.6m) is detected', () => {
+  const filePath = path.join(process.cwd(), 'public', 'assets', 'aistudio', 'image_02ea9b7c.png');
+  const buf = fs.readFileSync(filePath);
+  let off = 8;
+  let w = 0;
+  let h = 0;
+  let colType = 6;
+  const idatChunks: Buffer[] = [];
+  while (off + 8 <= buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString('ascii', off + 4, off + 8);
+    const chunk = buf.subarray(off + 8, off + 8 + len);
+    if (type === 'IHDR') {
+      w = chunk.readUInt32BE(0);
+      h = chunk.readUInt32BE(4);
+      colType = chunk[9];
+    } else if (type === 'IDAT') {
+      idatChunks.push(chunk);
+    } else if (type === 'IEND') {
+      break;
+    }
+    off += 12 + len;
+  }
+  const bpp = colType === 6 ? 4 : 3;
+  const stride = w * bpp;
+  const raw = zlib.inflateSync(Buffer.concat(idatChunks));
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const prev = new Uint8Array(stride);
+  const cur = new Uint8Array(stride);
+  const paeth = (a: number, b: number, c: number) => {
+    const p = a + b - c;
+    const pa = Math.abs(p - a);
+    const pb = Math.abs(p - b);
+    const pc = Math.abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+  };
+  for (let y = 0; y < h; y++) {
+    const f = raw[y * (stride + 1)];
+    for (let i = 0; i < stride; i++) {
+      const xByte = raw[y * (stride + 1) + 1 + i];
+      const a = i >= bpp ? cur[i - bpp] : 0;
+      const b = prev[i];
+      const c = i >= bpp ? prev[i - bpp] : 0;
+      let val = xByte;
+      if (f === 1) val = (xByte + a) & 255;
+      else if (f === 2) val = (xByte + b) & 255;
+      else if (f === 3) val = (xByte + ((a + b) >> 1)) & 255;
+      else if (f === 4) val = (xByte + paeth(a, b, c)) & 255;
+      cur[i] = val;
+    }
+    for (let x = 0; x < w; x++) {
+      const si = x * bpp;
+      const di = (y * w + x) * 4;
+      rgba[di] = cur[si];
+      rgba[di + 1] = cur[si + 1];
+      rgba[di + 2] = cur[si + 2];
+      rgba[di + 3] = 255;
+    }
+    prev.set(cur);
+  }
+
+  const lat = -17.0;
+  const lon = -72.0;
+  const mPerDegLat = 110668;
+  const mPerDegLon = 111320 * Math.cos((lat * Math.PI) / 180);
+  const countPainted = (z: number): number => {
+    let total = 0;
+    for (const key of Object.keys(satTileData)) {
+      if (!key.startsWith(`${z}/`)) continue;
+      const bits = satTileData[key]?.bits;
+      if (!bits) continue;
+      for (let i = 0; i < bits.length; i++) {
+        let v = bits[i];
+        while (v) {
+          total += v & 1;
+          v >>= 1;
+        }
+      }
+    }
+    return total;
+  };
+
+  // Sample real clean fractured coastal cliff pixels directly from image_02ea9b7c.png (x=280..480, y=10..86)
+  const cropX0 = 280;
+  const cropY0 = 10;
+  const cropW = 200;
+  const cropH = 76;
+  const sampleCliff = (sxPx: number, syPx: number): [number, number, number] => {
+    const cx = cropX0 + (((Math.round(sxPx) % cropW) + cropW) % cropW);
+    const cy = cropY0 + (((Math.round(syPx) % cropH) + cropH) % cropH);
+    const i = (cy * w + cx) * 4;
+    return [rgba[i], rgba[i + 1], rgba[i + 2]];
+  };
+
+  const imgPxPerM = 9.4;
+  const roadAngRad = (13.8 * Math.PI) / 180;
+  const vx = Math.cos(roadAngRad);
+  const vy = Math.sin(roadAngRad);
+  const ux = -vy;
+  const uy = vx;
+
+  const loadSceneTiles = (z: number, includeShiftedRoad: boolean) => {
+    clearSatelliteCache();
+    const centerP = proj(lat, lon, z);
+    const scaleMpp = mpp(lat, z);
+    const tx0 = Math.floor(centerP[0] / 256) - 1;
+    const ty0 = Math.floor(centerP[1] / 256) - 1;
+    for (let ty = ty0; ty <= ty0 + 2; ty++) {
+      for (let tx = tx0; tx <= tx0 + 2; tx++) {
+        const bufTile = new Uint8ClampedArray(256 * 256 * 4);
+        for (let py = 0; py < 256; py++) {
+          for (let px = 0; px < 256; px++) {
+            const wx = tx * 256 + px + 0.5;
+            const wy = ty * 256 + py + 0.5;
+            const dxM = (wx - centerP[0]) * scaleMpp;
+            const dyM = (wy - centerP[1]) * scaleMpp;
+            const uM = dxM * ux + dyM * uy;
+            const vM = dxM * vx + dyM * vy;
+            let rgb: [number, number, number] = sampleCliff(
+              vM * imgPxPerM,
+              uM * imgPxPerM
+            );
+            if (includeShiftedRoad) {
+              if (uM >= 4.4 && uM < 7.3) {
+                rgb = [163, 153, 144];
+              } else if (uM >= 7.3 && uM <= 14.9) {
+                const isNorthEdge = Math.abs(uM - 7.6) <= 0.22;
+                const isSouthEdge = Math.abs(uM - 14.6) <= 0.22;
+                const vMod = ((vM % 6.0) + 6.0) % 6.0;
+                const isCenterDash = Math.abs(uM - 11.1) <= 0.22 && vMod < 2.2;
+                if (isNorthEdge || isSouthEdge || isCenterDash) {
+                  rgb = [184, 181, 179];
+                } else {
+                  rgb = [92, 83, 77];
+                }
+              }
+            }
+            const di = (py * 256 + px) * 4;
+            bufTile[di] = rgb[0];
+            bufTile[di + 1] = rgb[1];
+            bufTile[di + 2] = rgb[2];
+            bufTile[di + 3] = 255;
+          }
+        }
+        registerRawSatTileForTest(`${z}/${tx}/${ty}`, bufTile);
+      }
+    }
+  };
+
+  // 1) Pure fractured cliff rock directly under shifted OSM (both 1S and non-1S) must be rejected
+  for (const routeCfg of [
+    { id: 34001, name: 'Au. Costanera Nte.', ref: '1S' },
+    { id: 34002, name: 'Carretera Central', ref: '22' },
+  ]) {
+    loadSceneTiles(19, false);
+    const pt = makePoint(routeCfg.id, lat, lon, `cliff_only ${routeCfg.ref}`);
+    const way = makeStraightWay(
+      routeCfg.id + 100,
+      lat - (-60 * vy) / mPerDegLat,
+      lon + (-60 * vx) / mPerDegLon,
+      lat - (60 * vy) / mPerDegLat,
+      lon + (60 * vx) / mPerDegLon,
+      { highway: 'trunk', name: routeCfg.name, ref: routeCfg.ref, half: '4.0' }
+    );
+    computeOsmDistances([pt], [way], ALL_GROUPS, ALL_COLORS);
+    computeSatDistances([pt], 19, true, [way], ALL_GROUPS, ALL_COLORS);
+    assert.equal(pt.satInside, false, `Cliff rock (${routeCfg.ref}) must be rejected`);
+    assert.equal(countPainted(19), 0, `Cliff rock (${routeCfg.ref}) must paint 0 pixels`);
+  }
+
+  // 2) Pin on fractured cliff rock with displaced OSM + real 3_lines carriageway at +7.6..+14.6m
+  loadSceneTiles(19, true);
+  const cliffWithRoadPt = makePoint(34010, lat, lon, 'cliff_plus_shifted_3lines');
+  const shiftedWay = makeStraightWay(
+    34110,
+    lat - (-60 * vy) / mPerDegLat,
+    lon + (-60 * vx) / mPerDegLon,
+    lat - (60 * vy) / mPerDegLat,
+    lon + (60 * vx) / mPerDegLon,
+    { highway: 'trunk', name: 'Au. Costanera Nte.', ref: '1S', half: '4.0' }
+  );
+  computeOsmDistances([cliffWithRoadPt], [shiftedWay], ALL_GROUPS, ALL_COLORS);
+  computeSatDistances([cliffWithRoadPt], 19, true, [shiftedWay], ALL_GROUPS, ALL_COLORS);
+  assert.equal(cliffWithRoadPt.satInside, false, 'Pin on cliff beside shifted 3_lines road must be rejected');
+  assert.equal(countPainted(19), 0, 'Must not paint green mask over fractured cliff rock');
+  assert.equal(
+    cliffWithRoadPt.satRadar?.pattern,
+    '3_lines',
+    `Expected displaced 3_lines detection, got step=${cliffWithRoadPt.satRadar?.stepUsed} pat=${cliffWithRoadPt.satRadar?.pattern}`
+  );
+  assert.equal(cliffWithRoadPt.satRadar?.stepUsed, 1, 'Expected Paso 1 wide shifted 3_lines detection');
+  assert.ok(
+    (cliffWithRoadPt.satRadar?.centerlinePts.length ?? 0) >= 6,
+    'Expected yellow dots plotted along the displaced 3_lines road'
+  );
+});
+
+
